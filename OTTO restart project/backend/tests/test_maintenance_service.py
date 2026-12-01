@@ -186,13 +186,34 @@ class MaintenanceServicePostgresTests(unittest.TestCase):
                     ),
                     {"id": ep_id, "sp": sp_id, "sku": sku, "obs": obs_id, "rhash": f"{idx:064x}"},
                 )
+                ev_id = str(uuid.uuid4()) if op_status == "PUBLISHED" else None
+                if ev_id is not None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO restart_events (id, account, data_scope, event_type, entity_type, entity_id, summary, metadata_json) "
+                            "VALUES (:id, 'JV', 'PRODUCTION', 'OTTO_CONFIRMED', 'OPERATION', :op_id, 'confirmed', '{}'::jsonb)"
+                        ),
+                        {"id": ev_id, "op_id": op_id},
+                    )
                 conn.execute(
                     text(
                         "INSERT INTO restart_operations "
-                        "(id, account, data_scope, source_product_id, candidate_episode_id, period, status, current_revision_number, updated_at) "
-                        "VALUES (:id, 'JV', 'PRODUCTION', :sp_id, :ep_id, '3M', :status, 1, CURRENT_TIMESTAMP - make_interval(days => :days))"
+                        "(id, account, data_scope, source_product_id, candidate_episode_id, period, status, attempt_number, created_by, "
+                        "target_sku, submission_state, processing_evidence_event_id, online_observation_id, current_revision_number, updated_at) "
+                        "VALUES (:id, 'JV', 'PRODUCTION', :sp_id, :ep_id, '3M', :status, 1, 'test', "
+                        ":target_sku, :sub_state, :ev_id, :online_obs_id, 1, CURRENT_TIMESTAMP - make_interval(days => :days))"
                     ),
-                    {"id": op_id, "sp_id": sp_id, "ep_id": ep_id, "status": op_status, "days": days_ago},
+                    {
+                        "id": op_id,
+                        "sp_id": sp_id,
+                        "ep_id": ep_id,
+                        "status": op_status,
+                        "target_sku": sku if op_status == "PUBLISHED" else None,
+                        "sub_state": "CONFIRMED" if op_status == "PUBLISHED" else "NEVER_SUBMITTED",
+                        "ev_id": ev_id,
+                        "online_obs_id": obs_id if op_status == "PUBLISHED" else None,
+                        "days": days_ago,
+                    },
                 )
                 conn.execute(
                     text(
