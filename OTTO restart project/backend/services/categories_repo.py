@@ -11,9 +11,13 @@ _CANDIDATE_DATA_DIRS = [
     "/app/data",
     os.path.join(_DIR, "..", "data"),
     os.path.join(_DIR, "..", "..", "backend", "data"),
+    os.path.join(_DIR, "..", "..", "..", "backend", "data"),
 ]
 
-DATA_DIR = next((d for d in _CANDIDATE_DATA_DIRS if os.path.isdir(d)), _CANDIDATE_DATA_DIRS[1])
+DATA_DIR = next(
+    (d for d in _CANDIDATE_DATA_DIRS if os.path.isfile(os.path.join(d, "categories.json"))),
+    next((d for d in _CANDIDATE_DATA_DIRS if os.path.isdir(d)), _CANDIDATE_DATA_DIRS[1]),
+)
 GROUPS_PATH = os.path.join(DATA_DIR, "category_groups.json")
 CATEGORIES_PATH = os.path.join(DATA_DIR, "categories.json")
 DEFAULTS_PATH = os.path.join(DATA_DIR, "default_attributes.json")

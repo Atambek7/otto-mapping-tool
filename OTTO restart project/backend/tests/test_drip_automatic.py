@@ -245,7 +245,7 @@ class AutomaticPreparationTests(unittest.TestCase):
     def test_success_binds_checked_snapshot_and_redelivery_does_not_prepare_again(self):
         operation,batch,item=self.start_auto()
         sources={'otto_product':{},'otto_prices':{},'fulfillment':{},'aftercool':None}
-        with patch('jobs.preparation_handler.prepare_operation_revision',return_value={'revisionNumber':1}) as prepare, patch('jobs.preparation_handler.record_operation_qc',return_value={'outcome':'PASSED_AUTO','id':operation['qcId']}) as qc, patch('jobs.preparation_handler.heartbeat_job'):
+        with patch('jobs.preparation_handler.prepare_operation_revision',return_value={'revisionNumber':1}) as prepare, patch('jobs.preparation_handler.record_operation_qc',return_value={'outcome':'PASSED_AUTO','id':operation['qcId']}) as qc, patch('jobs.preparation_handler.heartbeat_job'), patch('jobs.preparation_handler._title_proposal',return_value='Offline Drip Source Updated'):
             executor=create_preparation_executor(lambda:self.engine,environment={'OTTORESTART_MODE':'TEST'},source_reader=lambda *a,**k:sources)
             executor(self.job(item))
             executor(self.job(item))

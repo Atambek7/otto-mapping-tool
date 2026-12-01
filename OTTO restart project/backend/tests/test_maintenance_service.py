@@ -143,6 +143,14 @@ class MaintenanceServicePostgresTests(unittest.TestCase):
         old_pub_file = "upscaled_JV_oldpub00003.jpg"
 
         with self.engine.begin() as conn:
+            run_id = str(uuid.uuid4())
+            conn.execute(
+                text(
+                    "INSERT INTO import_runs(id,account,source_filename,total_rows,status,data_scope,run_type,run_mode,run_state,started_at,finished_at) "
+                    "VALUES (:id,'JV','maint.json',3,'COMPLETED','PRODUCTION','FILE_IMPORT','BASELINE','SUCCEEDED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+                ),
+                {"id": run_id},
+            )
             for idx, (fname, op_status, days_ago) in enumerate(
                 [
                     (active_file, "READY", 20),
@@ -152,6 +160,7 @@ class MaintenanceServicePostgresTests(unittest.TestCase):
                 start=1,
             ):
                 sp_id = str(uuid.uuid4())
+                obs_id = str(uuid.uuid4())
                 ep_id = str(uuid.uuid4())
                 op_id = str(uuid.uuid4())
                 rev_id = str(uuid.uuid4())
@@ -165,10 +174,17 @@ class MaintenanceServicePostgresTests(unittest.TestCase):
                 )
                 conn.execute(
                     text(
-                        "INSERT INTO candidate_episodes (id, account, data_scope, source_product_id, period, status, confirmed_ean) "
-                        "VALUES (:id, 'JV', 'PRODUCTION', :sp_id, '3M', 'OPEN', :sku)"
+                        "INSERT INTO otto_status_observations(id,run_id,account,data_scope,sequence_no,requested_sku,response_sku,source_product_id,confirmed_ean,http_status,classification,period,reason,status,market_place_status,active,errors_json,error_codes_json,error_titles_json,unknown_codes_json,response_json,response_hash,reduction_status) "
+                        "VALUES (:id,:run,'JV','PRODUCTION',:seq,:sku,:sku,:sp,:sku,200,'EXACT_CODE','3M','602016 - LOW_PERFORMER','REJECTED','INACTIVE',FALSE,'[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'{}'::jsonb,:rhash,'OPENED')"
                     ),
-                    {"id": ep_id, "sp_id": sp_id, "sku": sku},
+                    {"id": obs_id, "run": run_id, "seq": idx, "sku": sku, "sp": sp_id, "rhash": f"{idx:064x}"},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO candidate_episodes(id,account,data_scope,observed_sku,canonical_identity,source_product_id,confirmed_ean,period,classification,origin,first_observation_id,last_observation_id,last_response_hash) "
+                        "VALUES (:id,'JV','PRODUCTION',:sku,:sku,:sp,:sku,'3M','EXACT_CODE','NEW',:obs,:obs,:rhash)"
+                    ),
+                    {"id": ep_id, "sp": sp_id, "sku": sku, "obs": obs_id, "rhash": f"{idx:064x}"},
                 )
                 conn.execute(
                     text(
