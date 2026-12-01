@@ -26,7 +26,7 @@ from services.operation_service import (
     begin_submission,
     mark_submission_unknown,
 )
-from services.preparation_service import PreparationError, price_snapshot_from_sources
+from services.preparation_service import PreparationError, manual_price_snapshot, price_snapshot_from_sources
 from services.qc_service import QC_POLICY_VERSION
 from services.title_policy import PreparedTitleError, normalize_title_whitespace, validate_prepared_title
 
@@ -110,6 +110,19 @@ def enqueue_submission_job(
                       "payloadHash": payload_hash.strip(), "published": False},
         )
     return {"jobId": job.job.id, "created": job.created}
+
+
+def _is_manual_price_snapshot(price_snapshot: Mapping[str, Any] | None) -> bool:
+    if not isinstance(price_snapshot, Mapping):
+        return False
+    target = price_snapshot.get("targetPriceCents")
+    return (
+        price_snapshot.get("selectedSource") == "OPERATOR_MANUAL_EDIT"
+        and price_snapshot.get("formula") == "OPERATOR_MANUAL_PRICE"
+        and price_snapshot.get("source") == "OPERATOR_MANUAL_EDIT"
+        and type(target) is int
+        and target > 0
+    )
 
 
 def _approved_product_payload(
@@ -615,20 +628,46 @@ def begin_submission_attempt(
     if not isinstance(source_price_response, Mapping) or source_price_response.get("sku") != source_sku:
         raise SubmissionError("SOURCE_SKU_MISMATCH", "Current standard price does not confirm the original source SKU.")
     source_type = str(source_snapshot.get("sourceType") or "")
-    try:
-        current_price = price_snapshot_from_sources(
-            normalized_account, source_price_response, source_type=source_type,
-            aftercool_price_cents=aftercool_price_cents,
+    if _is_manual_price_snapshot(price_snapshot):
+        target_manual_cents = int(price_snapshot["targetPriceCents"])
+        saved_manual_price = conn.execute(
+            text(
+                "SELECT rpe.price_cents FROM restart_operations o "
+                "LEFT JOIN restart_product_edits rpe ON rpe.candidate_episode_id=o.candidate_episode_id "
+                "AND rpe.account=o.account AND rpe.data_scope=o.data_scope "
+                "WHERE o.id=:op_id AND o.account=:account AND o.data_scope='PRODUCTION'"
+            ),
+            {"op_id": op_id, "account": normalized_account},
+        ).scalar_one_or_none()
+        if saved_manual_price is not None and int(saved_manual_price) != target_manual_cents:
+            raise SubmissionError("SOURCE_PRICE_CHANGED", "The saved manual price changed after this revision was prepared.")
+        current_price = manual_price_snapshot(
+            target_manual_cents,
+            otto_price_cents=price_snapshot.get("ottoStandardPriceCents") if type(price_snapshot.get("ottoStandardPriceCents")) is int else None,
+            aftercool_price_cents=price_snapshot.get("aftercoolStartPriceCents") if type(price_snapshot.get("aftercoolStartPriceCents")) is int else None,
         )
-    except PreparationError as error:
-        raise SubmissionError(error.code, str(error)) from None
-    for field in (
-        "currency", "ottoStandardPriceCents", "aftercoolStartPriceCents", "originalPriceCents",
-        "selectedSource", "discountCents", "discountedPriceCents", "targetPriceCents", "targetFractionCents",
-        "uvpPriceCents", "uvpFormula", "formula",
-    ):
-        if price_snapshot.get(field) != current_price.get(field):
-            raise SubmissionError("SOURCE_PRICE_CHANGED", "A current source price no longer matches the immutable revision.")
+        for field in (
+            "currency", "originalPriceCents", "selectedSource", "discountCents",
+            "discountedPriceCents", "targetPriceCents", "targetFractionCents",
+            "uvpPriceCents", "uvpFormula", "formula",
+        ):
+            if price_snapshot.get(field) != current_price.get(field):
+                raise SubmissionError("SOURCE_PRICE_CHANGED", "The manual price snapshot no longer matches the immutable revision.")
+    else:
+        try:
+            current_price = price_snapshot_from_sources(
+                normalized_account, source_price_response, source_type=source_type,
+                aftercool_price_cents=aftercool_price_cents,
+            )
+        except PreparationError as error:
+            raise SubmissionError(error.code, str(error)) from None
+        for field in (
+            "currency", "ottoStandardPriceCents", "aftercoolStartPriceCents", "originalPriceCents",
+            "selectedSource", "discountCents", "discountedPriceCents", "targetPriceCents", "targetFractionCents",
+            "uvpPriceCents", "uvpFormula", "formula",
+        ):
+            if price_snapshot.get(field) != current_price.get(field):
+                raise SubmissionError("SOURCE_PRICE_CHANGED", "A current source price no longer matches the immutable revision.")
 
     try:
         state = begin_submission(

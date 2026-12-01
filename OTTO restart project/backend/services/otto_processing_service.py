@@ -30,9 +30,10 @@ from services.operation_service import (
 TASK_JOB_TYPE = "otto.poll_product_task"
 ONLINE_JOB_TYPE = "otto.confirm_online"
 TASK_DEADLINE = timedelta(hours=24)
-ONLINE_DEADLINE = timedelta(hours=6)
+ONLINE_DEADLINE = timedelta(hours=24)
 BASE_POLL_SECONDS = 60
 MAX_POLL_SECONDS = 900
+_PERMANENT_MEDIA_ERROR_CODES = ("300011", "MEDIA_ASSET_INVALID_TYPE", "MEDIA_ASSET_UNSUPPORTED")
 _TASK_PATH = re.compile(
     r"^/v5/products/update-tasks/"
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -631,16 +632,22 @@ def _schedule_online_poll(
     if poll is None or poll["state"] != "POLLING" or str(poll["current_job_id"]) != job_id:
         return {"scheduled": False, "stale": True}
     current = _now(now)
+    preserved_status = (last_status[:100] if last_status else None) or poll["last_status"]
     if current >= poll["deadline_at"]:
-        _mark_online_review(conn, account=account, operation_id=operation_id, code="MARKETPLACE_ONLINE_DEADLINE")
+        final_code = (
+            _safe_code(poll["last_error_code"], "MARKETPLACE_ONLINE_DEADLINE")
+            if poll["last_error_code"] and str(poll["last_error_code"]).startswith("OTTO_")
+            else _safe_code(error_code, "MARKETPLACE_ONLINE_DEADLINE")
+        )
+        _mark_online_review(conn, account=account, operation_id=operation_id, code=final_code)
         conn.execute(
             text("UPDATE otto_online_polls SET state='DEADLINE',current_job_id=NULL,last_status=:status,"
                  "last_error_code=:error,completed_at=:now,updated_at=:now WHERE operation_id=:id AND account=:account"),
-            {"status": last_status[:100] if last_status else None,
-             "error": _safe_code(error_code, "MARKETPLACE_ONLINE_DEADLINE"), "now": current,
+            {"status": preserved_status,
+             "error": final_code, "now": current,
              "id": operation_id, "account": account},
         )
-        return {"scheduled": False, "state": "DEADLINE"}
+        return {"scheduled": False, "state": "DEADLINE", "errorCode": final_code}
     count = int(poll["poll_count"]) + 1
     delay = max(0, min(int(delay_seconds), 86_400))
     next_at = min(current + timedelta(seconds=delay), poll["deadline_at"])
@@ -652,8 +659,8 @@ def _schedule_online_poll(
     conn.execute(
         text("UPDATE otto_online_polls SET poll_count=:count,current_job_id=:job,last_status=:status,"
              "last_error_code=:error,updated_at=:now WHERE operation_id=:id AND account=:account AND state='POLLING'"),
-        {"count": count, "job": job.job.id, "status": last_status[:100] if last_status else None,
-         "error": _safe_code(error_code, "MARKETPLACE_STATUS_RETRY") if error_code else None,
+        {"count": count, "job": job.job.id, "status": preserved_status,
+         "error": _safe_code(error_code, "MARKETPLACE_STATUS_RETRY") if error_code else poll["last_error_code"],
          "now": current, "id": operation_id, "account": account},
     )
     return {"scheduled": True, "jobId": job.job.id, "pollCount": count, "availableAt": next_at.isoformat()}
@@ -697,6 +704,38 @@ def _mark_online_review(conn: Connection, *, account: str, operation_id: str, co
         entity_id=operation_id, summary="ONLINE could not be confirmed before the polling deadline or after a read error",
         metadata={"errorCode": safe, "published": False},
     )
+
+
+def _extract_marketplace_error(response: Mapping[str, Any]) -> tuple[str | None, bool]:
+    """Return (safe_error_code, is_permanent) from an OTTO marketplace-status response."""
+    raw_errors = response.get("errors")
+    if not isinstance(raw_errors, list) or not raw_errors:
+        return None, False
+    codes: list[str] = []
+    for entry in raw_errors:
+        if isinstance(entry, Mapping):
+            raw_code = str(entry.get("code") or "").strip()
+            if raw_code:
+                codes.append(raw_code)
+    if not codes:
+        return None, False
+
+    def _to_safe(raw: str) -> str:
+        normalized = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_").upper()
+        if not normalized.startswith("OTTO_"):
+            normalized = f"OTTO_{normalized}"
+        return _safe_code(normalized[:64], "OTTO_MARKETPLACE_RESTRICTED")
+
+    # Prefer permanent media/content errors first (e.g. 300011 - MEDIA_ASSET_INVALID_TYPE)
+    for raw in codes:
+        upper = raw.upper()
+        if any(token in upper for token in _PERMANENT_MEDIA_ERROR_CODES):
+            return _to_safe(raw), True
+
+    # Prefer more specific codes over generic 401001 ("Hauptbilder nicht vorhanden" while processing)
+    specific = [c for c in codes if not c.startswith("401001")]
+    chosen = specific[0] if specific else codes[0]
+    return _to_safe(chosen), False
 
 
 def record_online_status_response(
@@ -756,12 +795,25 @@ def record_online_status_response(
         response=response, http_status=200,
     )
     if not online:
+        mp_error_code, is_permanent_error = _extract_marketplace_error(response)
+        status_str = str(marketplace_status)[:100] if isinstance(marketplace_status, str) else None
+        if is_permanent_error and mp_error_code:
+            _mark_online_review(conn, account=normalized_account, operation_id=operation_id, code=mp_error_code)
+            conn.execute(
+                text("UPDATE otto_online_polls SET state='NEEDS_REVIEW',current_job_id=NULL,poll_count=poll_count+1,"
+                     "last_status=:status,last_error_code=:error,completed_at=:now,updated_at=:now "
+                     "WHERE operation_id=:id AND account=:account"),
+                {"status": status_str, "error": mp_error_code, "now": current,
+                 "id": operation_id, "account": normalized_account},
+            )
+            return {"state": "NEEDS_REVIEW", "observationId": observation_id,
+                    "errorCode": mp_error_code, "published": False}
         result = _schedule_online_poll(
             conn, account=normalized_account, operation_id=operation_id, job_id=job_id,
             now=current,
             delay_seconds=min(BASE_POLL_SECONDS * (2 ** min(int(poll["poll_count"]), 4)), MAX_POLL_SECONDS),
-            last_status=str(marketplace_status) if isinstance(marketplace_status, str) else None,
-            error_code=None,
+            last_status=status_str,
+            error_code=mp_error_code,
         )
         return {"state": "POLLING" if result.get("scheduled") else result.get("state", "NEEDS_REVIEW"),
                 "observationId": observation_id, "published": False, **result}

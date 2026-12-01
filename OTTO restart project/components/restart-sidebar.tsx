@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  Activity,
   BookOpenText,
   Clock3,
   Factory,
@@ -35,7 +36,13 @@ export function RestartSidebar({ desktopHidden = false, mobileOpen = false, onNa
         { href: "/direct-otto", label: t("nav.directOtto"), icon: Send },
       ],
     },
-    { label: t("nav.sectionData"), items: [{ href: "/library", label: t("nav.library"), icon: BookOpenText }] },
+    {
+      label: t("nav.sectionData"),
+      items: [
+        { href: "/monitor", label: t("nav.workMonitor"), icon: Activity },
+        { href: "/library", label: t("nav.library"), icon: BookOpenText },
+      ],
+    },
   ];
 
   return (

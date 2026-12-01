@@ -302,7 +302,23 @@ def evaluate_qc(snapshot: Mapping[str, Any]) -> QCDecision:
     if any(not _is_int(value) for value in required_prices):
         review("PRICE_SNAPSHOT_INCOMPLETE")
     else:
-        if source_type == "OTTO_DIRECT" and (not _is_int(otto_price) or otto_price <= 0):
+        is_manual_price = (
+            price.get("selectedSource") == "OPERATOR_MANUAL_EDIT"
+            and price.get("formula") == "OPERATOR_MANUAL_PRICE"
+            and price.get("source") == "OPERATOR_MANUAL_EDIT"
+        )
+        if is_manual_price:
+            if not _is_int(target_price) or target_price <= 0:
+                block("MANUAL_PRICE_INVALID")
+                expected = None
+            else:
+                from services.preparation_service import manual_price_snapshot
+                expected = manual_price_snapshot(
+                    target_price,
+                    otto_price_cents=otto_price if _is_int(otto_price) else None,
+                    aftercool_price_cents=aftercool_price if _is_int(aftercool_price) else None,
+                )
+        elif source_type == "OTTO_DIRECT" and (not _is_int(otto_price) or otto_price <= 0):
             review("OTTO_PRICE_SNAPSHOT_INCOMPLETE")
             expected = None
         elif source_type in {"AFTERBUY", "AFTERCOOL"} and not (
@@ -401,14 +417,39 @@ def evaluate_qc(snapshot: Mapping[str, Any]) -> QCDecision:
         block("OTTO_PRODUCT_DESCRIPTION_MISSING")
     if not isinstance(target_description.get("brandId"), str) or not target_description.get("brandId", "").strip():
         block("OTTO_BRAND_ID_MISSING")
-    if not isinstance(target_description.get("description"), str) or not target_description.get("description", "").strip():
+    desc_text = target_description.get("description")
+    if not isinstance(desc_text, str) or not desc_text.strip():
         block("OTTO_DESCRIPTION_MISSING")
+    elif len(desc_text) > 2000:
+        block("OTTO_DESCRIPTION_TOO_LONG")
     target_bullets = target_description.get("bulletPoints")
-    if not isinstance(target_bullets, list) or any(not isinstance(item, str) or not item.strip() for item in target_bullets):
+    if (
+        not isinstance(target_bullets, list)
+        or len(target_bullets) > 5
+        or any(not isinstance(item, str) or not item.strip() or len(item) > 180 for item in target_bullets)
+    ):
         block("OTTO_BULLET_POINTS_INVALID")
+    from services.ai_service import contains_prohibited_environmental_claim
+    if (isinstance(title, str) and title.strip() and contains_prohibited_environmental_claim(title)) or (
+        isinstance(target_bullets, list)
+        and any(isinstance(item, str) and contains_prohibited_environmental_claim(item) for item in target_bullets)
+    ):
+        block("OTTO_PROHIBITED_ENVIRONMENTAL_CLAIM")
     logistics = target_package.get("logistics")
     if not isinstance(logistics, Mapping) or not logistics:
         block("OTTO_LOGISTICS_MISSING")
+    elif "packingUnits" in logistics:
+        packing_units = logistics.get("packingUnits")
+        if (
+            not isinstance(packing_units, list)
+            or not packing_units
+            or any(
+                not isinstance(unit, Mapping)
+                or any(not _is_int(unit.get(dim)) or int(unit.get(dim)) <= 0 for dim in ("weight", "width", "height", "length"))
+                for unit in packing_units
+            )
+        ):
+            block("OTTO_LOGISTICS_INVALID")
     compliance = target_package.get("compliance")
     if not isinstance(compliance, Mapping) or not compliance:
         block("OTTO_COMPLIANCE_MISSING")
@@ -444,6 +485,7 @@ def evaluate_qc(snapshot: Mapping[str, Any]) -> QCDecision:
         if not isinstance(content_attributes, list):
             review("ATTRIBUTES_MISSING")
             content_attributes = []
+        from services.categories_repo import BULLET_POINT_ATTR_SET
         found: dict[str, dict[str, Any]] = {}
         for attribute in content_attributes:
             if not isinstance(attribute, dict):
@@ -458,14 +500,27 @@ def evaluate_qc(snapshot: Mapping[str, Any]) -> QCDecision:
                 block("ATTRIBUTE_DUPLICATE")
                 continue
             found[name] = attribute
+            is_bullet_point = name.strip().casefold() in BULLET_POINT_ATTR_SET
+            is_multi = bool(schema_attribute.get("multiValue"))
+            value_parts = (
+                [value.strip()]
+                if is_bullet_point
+                else ([p.strip() for p in value.split(";") if p.strip()] if ";" in value else [value.strip()])
+            )
+            if not is_multi and not is_bullet_point and len(value_parts) > 1:
+                issues.append(QCIssue("ATTRIBUTE_MULTI_VALUE_NOT_ALLOWED", "BLOCKED", name, value))
+            attr_type = str(schema_attribute.get("type") or "").strip().upper()
+            if attr_type in {"INTEGER", "FLOAT", "DOUBLE", "DECIMAL", "NUMBER"}:
+                num_pattern = r"[+-]?\d+" if attr_type == "INTEGER" else r"[+-]?\d+(?:\.\d+)?"
+                if not value_parts or any(not re.fullmatch(num_pattern, p) for p in value_parts):
+                    issues.append(QCIssue("ATTRIBUTE_TYPE_INVALID", "BLOCKED", name, value))
             allowed_values = schema_attribute.get("allowedValues")
             if allowed_values is not None:
                 if not isinstance(allowed_values, list):
                     issues.append(QCIssue("ATTRIBUTE_ENUM_INVALID", "BLOCKED", name, value, tuple(allowed_values) if isinstance(allowed_values,list) else None))
                 elif len(allowed_values) > 0:
-                    if (schema_attribute.get("multiValue") or ";" in value) and ";" in value:
-                        parts = [p.strip() for p in value.split(";") if p.strip()]
-                        if not parts or any(p not in allowed_values for p in parts):
+                    if is_multi and ";" in value:
+                        if not value_parts or any(p not in allowed_values for p in value_parts):
                             issues.append(QCIssue("ATTRIBUTE_ENUM_INVALID", "BLOCKED", name, value, tuple(allowed_values) if isinstance(allowed_values,list) else None))
                     elif value not in allowed_values:
                         issues.append(QCIssue("ATTRIBUTE_ENUM_INVALID", "BLOCKED", name, value, tuple(allowed_values) if isinstance(allowed_values,list) else None))
@@ -479,13 +534,15 @@ def evaluate_qc(snapshot: Mapping[str, Any]) -> QCDecision:
                 if name not in found:
                     issues.append(QCIssue("REQUIRED_LEGAL_ATTRIBUTE_MISSING" if schema_attribute.get("legal") else "REQUIRED_ATTRIBUTE_MISSING", "BLOCKED", name))
 
+        from services.categories_repo import BULLET_POINT_ATTR_SET
+        non_payload_attrs = {"marke", "brandid", "brand id"} | BULLET_POINT_ATTR_SET
         expected_package_attributes = [
             {"name": item["name"],
              "values": [part.strip() for part in str(item["value"]).split(";") if part.strip()],
              "additional": False}
             for item in content_attributes
             if isinstance(item, dict) and isinstance(item.get("name"), str)
-            and item["name"].strip().casefold() not in {"marke", "brandid", "brand id"}
+            and item["name"].strip().casefold() not in non_payload_attrs
         ]
         if target_description.get("category") != (category_schema.get("category") or content.get("category")):
             block("OTTO_PACKAGE_CATEGORY_MISMATCH")
@@ -507,8 +564,13 @@ def evaluate_qc(snapshot: Mapping[str, Any]) -> QCDecision:
             if not isinstance(image, dict) or not isinstance(image.get("url"), str):
                 block("IMAGE_FORMAT_INVALID")
                 continue
-            parsed = urlsplit(image["url"])
-            if parsed.scheme != "https" or not parsed.hostname:
+            img_url = image["url"]
+            parsed = urlsplit(img_url)
+            if (
+                parsed.scheme != "https"
+                or not parsed.hostname
+                or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in img_url)
+            ):
                 block("IMAGE_URL_INVALID")
                 continue
             image_refs = image.get("sourceRefs")
@@ -656,7 +718,7 @@ def record_operation_qc(
     fulfillment_snapshot = _fetch_json(revision, "fulfillment_snapshot_json")
     payload = _fetch_json(revision, "payload_json")
     saved_edit = conn.execute(text(
-        "SELECT title,category,attributes_json FROM restart_product_edits WHERE account=:account "
+        "SELECT title,category,attributes_json,price_cents FROM restart_product_edits WHERE account=:account "
         "AND data_scope='PRODUCTION' AND candidate_episode_id=:candidate_id"
     ), {"account": account, "candidate_id": operation["candidate_episode_id"]}).mappings().first()
     if saved_edit:
@@ -683,21 +745,34 @@ def record_operation_qc(
             if is_placeholder_attribute_value(value):
                 continue
             attr_type = str(attr_def.get("type") or "").strip().upper()
-            if attr_type in {"INTEGER", "FLOAT"}:
-                ok_num, _ = validate_numeric_attribute_value(value, attr_type)
-                if not ok_num:
+            if attr_type in {"INTEGER", "FLOAT", "DOUBLE", "DECIMAL", "NUMBER"}:
+                numeric_val = validate_numeric_attribute_value(value, attr_def)
+                if numeric_val is None:
                     continue
-            filtered_expected[attr_def["name"]] = normalize_schema_attribute(value, attr_def)
+                filtered_expected[attr_def["name"]] = numeric_val
+            else:
+                filtered_expected[attr_def["name"]] = normalize_schema_attribute(value, attr_def)
         expected_attributes = filtered_expected
         revision_attributes = payload.get("attributes") if isinstance(payload, dict) else None
         revision_attributes = {
             item.get("name"): item.get("value") for item in revision_attributes
             if isinstance(item, dict) and isinstance(item.get("name"), str)
         } if isinstance(revision_attributes, list) else {}
+        saved_manual_price = saved_edit.get("price_cents")
+        manual_price_mismatch = (
+            type(saved_manual_price) is int
+            and saved_manual_price > 0
+            and (
+                not isinstance(payload, dict)
+                or payload.get("priceCents") != saved_manual_price
+                or _json_object(price_snapshot).get("selectedSource") != "OPERATOR_MANUAL_EDIT"
+            )
+        )
         if (
             not isinstance(payload, dict)
             or payload.get("title") != saved_edit["title"]
-            or payload.get("category") != saved_edit["category"]
+            or str(payload.get("category") or "").strip().casefold() != str(saved_edit["category"] or "").strip().casefold()
+            or manual_price_mismatch
             or any(str(value or "").strip() != str(revision_attributes.get(name) or "").strip()
                    for name, value in expected_attributes.items())
         ):
@@ -962,15 +1037,25 @@ def append_manual_revision(
         raise QCError("OTTO_PRODUCT_DESCRIPTION_MISSING", "Manual review requires the prepared OTTO product description.")
     product_description = dict(product_description)
     category_schema = source_snapshot.get("categorySchema")
+    from services.categories_repo import BULLET_POINT_ATTR_SET
+    from services.preparation_service import merge_bullet_points
+
+    non_payload_attrs = {"marke", "brandid", "brand id"} | BULLET_POINT_ATTR_SET
+    target_bullets = merge_bullet_points(
+        product_description.get("bulletPoints"),
+        attributes,
+        max_count=5,
+    )
     product_description.update({
         "productLine": normalize_title_whitespace(title),
         "category": category.strip(),
+        "bulletPoints": target_bullets,
         "attributes": [
             {"name": item["name"],
              "values": [part.strip() for part in item["value"].split(";") if part.strip()],
              "additional": False}
             for item in attributes
-            if item["name"].strip().casefold() not in {"marke", "brandid", "brand id"}
+            if item["name"].strip().casefold() not in non_payload_attrs
         ],
     })
     product_payload["productDescription"] = product_description

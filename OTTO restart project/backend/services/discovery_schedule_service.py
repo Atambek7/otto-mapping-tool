@@ -94,6 +94,8 @@ def _schedule_dto(row: Mapping[str, Any] | None, *, account: str) -> dict[str, A
             "baselineConfirmed": False,
             "baselineRunId": None,
             "baselineConfirmedAt": None,
+            "lastSuccessfulCutoff": None,
+            "nextWindowFrom": None,
             "enabled": False,
             "timezone": DEFAULT_TIMEZONE,
             "weekday": DEFAULT_WEEKDAY,
@@ -101,11 +103,17 @@ def _schedule_dto(row: Mapping[str, Any] | None, *, account: str) -> dict[str, A
             "nextAt": None,
             "lastScheduledSlotAt": None,
         }
+    cutoff = row["last_successful_cutoff"]
+    overlap_raw = row.get("overlap_seconds")
+    overlap_seconds = int(overlap_raw) if overlap_raw is not None else 172800
+    next_window_from = cutoff - timedelta(seconds=overlap_seconds) if cutoff is not None else None
     return {
         "account": account,
         "baselineConfirmed": row["baseline_confirmed_at"] is not None,
         "baselineRunId": str(row["baseline_run_id"]) if row["baseline_run_id"] else None,
         "baselineConfirmedAt": row["baseline_confirmed_at"],
+        "lastSuccessfulCutoff": cutoff,
+        "nextWindowFrom": next_window_from,
         "enabled": bool(row["schedule_enabled"]),
         "timezone": row["schedule_timezone"],
         "weekday": int(row["schedule_weekday"]),
@@ -118,8 +126,9 @@ def _schedule_dto(row: Mapping[str, Any] | None, *, account: str) -> dict[str, A
 def get_schedule(connection: Connection, *, account: str) -> dict[str, Any]:
     row = connection.execute(
         text(
-            "SELECT baseline_run_id, baseline_confirmed_at, schedule_enabled, schedule_timezone, "
-            "schedule_weekday, schedule_local_time, schedule_next_at, last_scheduled_slot_at "
+            "SELECT baseline_run_id, baseline_confirmed_at, last_successful_cutoff, overlap_seconds, "
+            "schedule_enabled, schedule_timezone, schedule_weekday, schedule_local_time, "
+            "schedule_next_at, last_scheduled_slot_at "
             "FROM discovery_cursors WHERE account=:account AND data_scope='PRODUCTION'"
         ),
         {"account": account},
@@ -163,12 +172,21 @@ def confirm_baseline(
         ),
         {"run_id": run_id, "account": account},
     ).mappings().all()
+    skipped_rows = 0
     verified_count = 0
     candidate_count = 0
     for row in rows:
-        if row["row_state"] == "DUPLICATE":
+        row_state = row["row_state"]
+        if row_state == "PENDING":
+            raise DiscoveryScheduleError(
+                "BASELINE_HAS_PENDING_ROWS",
+                "Wait until all baseline rows finish processing before confirming.",
+                status_code=409,
+            )
+        if row_state in {"DUPLICATE", "IDENTITY_UNRESOLVED", "ERROR"}:
+            skipped_rows += 1
             continue
-        if row["row_state"] == "INVALID":
+        if row_state == "INVALID":
             raise DiscoveryScheduleError("BASELINE_HAS_INVALID_ROWS", "Correct invalid identifiers and import the complete baseline again.", status_code=422)
         payload = _json_object(row["row_json"])
         status = _json_object(payload.get("ottoStatus"))
@@ -221,8 +239,18 @@ def confirm_baseline(
                 "'Оператор подтвердил покрытие baseline для обнаружения 3M/12M', CAST(:metadata AS jsonb))"
             ),
             {"id": str(uuid4()), "account": account, "run_id": run_id,
-             "metadata": json.dumps({"actor": actor[:128], "verifiedRows": verified_count, "candidateRows": candidate_count}, separators=(",", ":"))},
+             "metadata": json.dumps({"actor": actor[:128], "verifiedRows": verified_count, "candidateRows": candidate_count, "skippedRows": skipped_rows}, separators=(",", ":"))},
         )
+    from services.factory_service import confirm_account_factory_coverage
+
+    confirm_account_factory_coverage(
+        connection,
+        account=account,
+        run_id=str(run_id),
+        confirmed_at=current,
+        actor=actor[:128],
+        source="BASELINE_CONFIRMED",
+    )
     return {
         "account": account,
         "baselineRunId": str(run_id),
@@ -230,6 +258,7 @@ def confirm_baseline(
         "cutoffAt": run["cutoff_at"],
         "verifiedRows": verified_count,
         "candidateRows": candidate_count,
+        "skippedRows": skipped_rows,
     }
 
 
@@ -287,8 +316,9 @@ def update_schedule(
     )
     row = connection.execute(
         text(
-            "SELECT baseline_run_id, baseline_confirmed_at, schedule_enabled, schedule_timezone, "
-            "schedule_weekday, schedule_local_time, schedule_next_at, last_scheduled_slot_at "
+            "SELECT baseline_run_id, baseline_confirmed_at, last_successful_cutoff, overlap_seconds, "
+            "schedule_enabled, schedule_timezone, schedule_weekday, schedule_local_time, "
+            "schedule_next_at, last_scheduled_slot_at "
             "FROM discovery_cursors WHERE account=:account AND data_scope='PRODUCTION'"
         ),
         {"account": account},

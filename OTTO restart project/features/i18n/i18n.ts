@@ -1,5 +1,6 @@
 "use client";
 
+import { useCallback } from "react";
 import i18n from "i18next";
 import { initReactI18next, useTranslation } from "react-i18next";
 import { ru } from "./locales/ru";
@@ -57,6 +58,18 @@ export function setAppLanguage(lang: SupportedLanguage) {
 export function getAppLanguage(): SupportedLanguage {
   const current = i18n.language;
   return current === "en" ? "en" : "ru";
+}
+
+export function useLocaleText() {
+  const { i18n: instance } = useTranslation();
+  const isEn = instance.language === "en";
+  const tr = useCallback((ruText: string, enText: string) => (isEn ? enText : ruText), [isEn]);
+  return {
+    isEn,
+    lang: (isEn ? "en" : "ru") as SupportedLanguage,
+    locale: isEn ? "en-GB" : "ru-RU",
+    tr,
+  };
 }
 
 export { useTranslation };

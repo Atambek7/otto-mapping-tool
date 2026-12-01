@@ -38,10 +38,20 @@ import {
   DialogClose,
 } from "@/components/ui/dialog";
 
+interface AIModelOption {
+  id: string;
+  label: string;
+  model: string;
+  reasoning_effort: string | null;
+  description: string;
+}
+
 interface UserSettings {
   username: string;
   has_openai_key: boolean;
   openai_api_key_masked: string | null;
+  ai_model_preset?: string;
+  available_ai_models?: AIModelOption[];
 }
 
 interface CheckKeyResult {
@@ -58,6 +68,7 @@ export default function SettingsPage() {
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
   const [checkingKey, setCheckingKey] = useState(false);
   const [keyStatusResult, setKeyStatusResult] = useState<CheckKeyResult | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
@@ -141,6 +152,27 @@ export default function SettingsPage() {
       toast.error(t("settings.save_error_toast"));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleModelChange = async (presetId: string) => {
+    if (savingModel || settings?.ai_model_preset === presetId) return;
+    setSavingModel(true);
+    try {
+      const res = await fetchWithAuth(`/settings/me`, {
+        method: "POST",
+        body: JSON.stringify({ ai_model_preset: presetId }),
+      });
+      if (!res.ok) throw new Error("Save model failed");
+      const updated = await res.json();
+      setSettings(updated);
+      const label = updated.available_ai_models?.find((m: AIModelOption) => m.id === presetId)?.label || presetId;
+      toast.success(`Модель ИИ изменена на ${label}`);
+    } catch (e) {
+      console.error("Save model error", e);
+      toast.error("Не удалось сохранить модель ИИ");
+    } finally {
+      setSavingModel(false);
     }
   };
 
@@ -334,6 +366,96 @@ export default function SettingsPage() {
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {t("settings.account_note")}
             </p>
+          </div>
+        </div>
+      </div>
+
+      {/* AI Model Selection Card */}
+      <div className="bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800/70 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-violet-50 dark:bg-violet-950/50 flex items-center justify-center text-violet-600 dark:text-violet-400">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {currentLang === "en" ? "AI Model (OpenAI)" : "Модель нейросети (OpenAI)"}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {currentLang === "en"
+                  ? "Used for AI titles, category prediction, and attribute extraction"
+                  : "Используется для ИИ-названий, подбора категорий и извлечения атрибутов"}
+              </p>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700/60">
+            {settings?.ai_model_preset || "gpt-4o-mini"}
+          </span>
+        </div>
+
+        <div className="p-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {(
+              settings?.available_ai_models && settings.available_ai_models.length > 0
+                ? settings.available_ai_models
+                : [
+                    {
+                      id: "gpt-4o-mini",
+                      label: "GPT-4o mini",
+                      model: "gpt-4o-mini",
+                      reasoning_effort: null,
+                      description: "Быстрая базовая модель без скрытых reasoning-токенов.",
+                    },
+                    {
+                      id: "gpt-6-luna:medium",
+                      label: "GPT-6 Luna (Medium)",
+                      model: "gpt-6-luna",
+                      reasoning_effort: "medium",
+                      description: "GPT-6 Luna со средним уровнем рассуждения (reasoning: medium).",
+                    },
+                  ]
+            ).map((opt) => {
+              const isSelected = (settings?.ai_model_preset || "gpt-4o-mini") === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={savingModel}
+                  onClick={() => handleModelChange(opt.id)}
+                  className={`flex items-start justify-between gap-3 p-4 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
+                    isSelected
+                      ? "border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30 ring-1 ring-indigo-500/40"
+                      : "border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-slate-50/50 dark:bg-slate-900/30"
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                        {opt.label}
+                      </span>
+                      {opt.reasoning_effort ? (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800/50">
+                          {opt.reasoning_effort}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {opt.description}
+                    </p>
+                  </div>
+                  <div
+                    className={`mt-0.5 w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
+                      isSelected
+                        ? "bg-indigo-600 border-indigo-600 text-white"
+                        : "border-slate-300 dark:border-slate-700"
+                    }`}
+                  >
+                    {isSelected ? <CheckCircle2 className="w-3.5 h-3.5" /> : null}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>

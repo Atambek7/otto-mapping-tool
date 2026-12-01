@@ -11,9 +11,13 @@ _CANDIDATE_DATA_DIRS = [
     "/app/data",
     os.path.join(_DIR, "..", "data"),
     os.path.join(_DIR, "..", "..", "backend", "data"),
+    os.path.join(_DIR, "..", "..", "..", "backend", "data"),
 ]
 
-DATA_DIR = next((d for d in _CANDIDATE_DATA_DIRS if os.path.isdir(d)), _CANDIDATE_DATA_DIRS[1])
+DATA_DIR = next(
+    (d for d in _CANDIDATE_DATA_DIRS if os.path.isfile(os.path.join(d, "categories.json"))),
+    next((d for d in _CANDIDATE_DATA_DIRS if os.path.isdir(d)), _CANDIDATE_DATA_DIRS[1]),
+)
 GROUPS_PATH = os.path.join(DATA_DIR, "category_groups.json")
 CATEGORIES_PATH = os.path.join(DATA_DIR, "categories.json")
 DEFAULTS_PATH = os.path.join(DATA_DIR, "default_attributes.json")
@@ -71,8 +75,18 @@ def get_category_group_for_category(cat_id_or_name: Any) -> Optional[Dict[str, A
     return get_category_group(group_id)
 
 
+BULLET_POINT_ATTR_NAMES: tuple[str, ...] = (
+    "Bullet Point 1",
+    "Bullet Point 2",
+    "Bullet Point 3",
+    "Bullet Point 4",
+    "Bullet Point 5",
+)
+BULLET_POINT_ATTR_SET: Set[str] = {name.casefold() for name in BULLET_POINT_ATTR_NAMES}
+
 UNIVERSAL_ALLOWED_ATTRIBUTES: Set[str] = {
     "Marke",
+    *BULLET_POINT_ATTR_NAMES,
 }
 
 _LIGHTING_CAPABLE_GROUP_TOKENS = (
@@ -326,17 +340,18 @@ def get_category_schema_attributes(cat_id_or_name: Any) -> List[Dict[str, Any]]:
             "type": a.get("type"), "unit": a.get("unit"), "attributeId": a.get("attributeId", name),
         })
 
-    # Add universal Marke if not yet present in the group schema
-    for u in sorted(UNIVERSAL_ALLOWED_ATTRIBUTES):
+    # Add universal Marke and Bullet Point 1..5 if not yet present in the group schema
+    for u in ("Marke", *BULLET_POINT_ATTR_NAMES):
         if u not in seen:
             seen.add(u)
+            is_bullet = u.casefold() in BULLET_POINT_ATTR_SET
             results.append({
                 "name": u,
                 "required": u == "Marke",
-                "recommended": False,
+                "recommended": is_bullet,
                 "legal": False,
-                "relevance": "HIGH" if u == "Marke" else None,
-                "attributeGroup": None,
+                "relevance": "HIGH" if (u == "Marke" or is_bullet) else None,
+                "attributeGroup": "Bullet Points" if is_bullet else None,
                 "type": "STRING",
                 "allowedValues": None,
             })

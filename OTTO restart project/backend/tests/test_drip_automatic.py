@@ -231,11 +231,13 @@ class AutomaticPreparationTests(unittest.TestCase):
             row=conn.execute(text('SELECT * FROM restart_items WHERE id=:id'),{'id':item['id']}).mappings().one()
             self.assertEqual(row['status'],'NEEDS_REVIEW')
             self.assertEqual(row['last_error_code'],'TEST_SOURCE_FAILURE')
+            original_scheduled_at = row['scheduled_at']
             control_batch(conn,account='XL',batch_id=batch['id'],expected_version=batch['version'],action='retry-errors',actor='test')
             retried=conn.execute(text('SELECT * FROM restart_items WHERE id=:id'),{'id':item['id']}).mappings().one()
             self.assertEqual(retried['status'],'PREPARING')
             self.assertEqual(retried['preparation_generation'],2)
-            self.assertLessEqual(retried['scheduled_at'],datetime.now(timezone.utc))
+            # Future scheduled_at is preserved; past scheduled_at is bumped to now.
+            self.assertEqual(retried['scheduled_at'], original_scheduled_at)
         executor(self.job(item))  # stale generation must be a no-op
         with self.engine.connect() as conn:
             self.assertEqual(conn.execute(text('SELECT status FROM restart_items WHERE id=:id'),{'id':item['id']}).scalar_one(),'PREPARING')
@@ -243,7 +245,7 @@ class AutomaticPreparationTests(unittest.TestCase):
     def test_success_binds_checked_snapshot_and_redelivery_does_not_prepare_again(self):
         operation,batch,item=self.start_auto()
         sources={'otto_product':{},'otto_prices':{},'fulfillment':{},'aftercool':None}
-        with patch('jobs.preparation_handler.prepare_operation_revision',return_value={'revisionNumber':1}) as prepare, patch('jobs.preparation_handler.record_operation_qc',return_value={'outcome':'PASSED_AUTO','id':operation['qcId']}) as qc, patch('jobs.preparation_handler.heartbeat_job'):
+        with patch('jobs.preparation_handler.prepare_operation_revision',return_value={'revisionNumber':1}) as prepare, patch('jobs.preparation_handler.record_operation_qc',return_value={'outcome':'PASSED_AUTO','id':operation['qcId']}) as qc, patch('jobs.preparation_handler.heartbeat_job'), patch('jobs.preparation_handler._title_proposal',return_value='Offline Drip Source Updated'):
             executor=create_preparation_executor(lambda:self.engine,environment={'OTTORESTART_MODE':'TEST'},source_reader=lambda *a,**k:sources)
             executor(self.job(item))
             executor(self.job(item))

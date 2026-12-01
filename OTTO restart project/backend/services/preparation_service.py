@@ -14,7 +14,7 @@ from html import unescape
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Iterable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy import text
@@ -24,7 +24,7 @@ from services.ean_pool_service import EanPoolError, reserve_ean_for_operation
 from services.fulfillment_defaults import (
     classify_product_origin,
     default_fulfillment_reference,
-    target_fulfillment_for_origin,
+    resolve_target_fulfillment,
 )
 from services.compliance_defaults import COMPLIANCE_REFERENCE, product_safety_compliance
 from services.gtin_service import validate_gtin_eligibility
@@ -33,9 +33,47 @@ from services.title_policy import PreparedTitleError, normalize_title_whitespace
 
 _DISCOUNT_CENTS = {"JV": 1000, "XL": 2000}
 _UVP_FORMULA = "OTTOFLOW_TIERED_49_99_V1"
+_MAX_OTTO_DESCRIPTION_LENGTH = 2000
+_TRUSTED_HTTPS_UPGRADE_HOSTS = frozenset({
+    "varvara.de",
+    "www.varvara.de",
+    "jvfurniture.eu",
+    "www.jvfurniture.eu",
+    "handelshop24.com",
+    "www.handelshop24.com",
+    "jvmoebel.de",
+    "www.jvmoebel.de",
+})
 # Preparation stays closed until an exact, schema-validated OTTO target DTO
 # can be built from verified source and operator-reviewed content.
 TARGET_PAYLOAD_BUILDER_READY = True
+
+
+def _truncate_description(text_value: str, max_chars: int = _MAX_OTTO_DESCRIPTION_LENGTH) -> str:
+    cleaned = " ".join(str(text_value or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+    return cut if len(cut) >= max_chars // 2 else cleaned[:max_chars].strip()
+
+
+def canonicalize_remote_image_url(raw_url: Any) -> str | None:
+    """Normalize a remote image URL to an RFC 3986 percent-encoded HTTPS URL."""
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+    parsed = urlsplit(cleaned)
+    hostname = (parsed.hostname or "").strip().casefold()
+    scheme = parsed.scheme.casefold()
+    if scheme == "http" and hostname in _TRUSTED_HTTPS_UPGRADE_HOSTS:
+        scheme = "https"
+    if scheme != "https" or not hostname or parsed.username or parsed.password:
+        return None
+    encoded_path = quote(parsed.path, safe="/:@!$&'()*+,;=-._~%")
+    encoded_query = quote(parsed.query, safe="=&/:@!$'()*+,;?-._~%")
+    return urlunsplit((scheme, parsed.netloc, encoded_path, encoded_query, ""))
 
 
 class PreparationError(RuntimeError):
@@ -200,6 +238,98 @@ def price_snapshot_from_standard_price(account: str, response: Mapping[str, Any]
     return price_snapshot_from_sources(
         account, response, source_type="OTTO_DIRECT", aftercool_price_cents=None
     )
+
+
+def merge_bullet_points(
+    source_bullets: Any,
+    attr_items: Iterable[Mapping[str, Any]] | Mapping[str, Any] | None,
+    *,
+    fallback_facts: Iterable[str] = (),
+    max_count: int = 5,
+) -> list[str]:
+    """Merge existing OTTO bulletPoints with operator/AI Bullet Point 1..5 slots (max 5 total).
+
+    Existing synced bullet points are preserved in their slots; empty slots up to ``max_count``
+    are filled from ``Bullet Point 1..5``. When neither source nor edited bullet points exist,
+    falls back to ``fallback_facts[:max_count]``.
+    """
+    cleaned_source: list[str] = []
+    if isinstance(source_bullets, list):
+        for item in source_bullets:
+            if isinstance(item, str) and item.strip():
+                cleaned = " ".join(unescape(re.sub(r"<[^>]*>", " ", item)).split())[:180].strip()
+                if cleaned:
+                    cleaned_source.append(cleaned)
+
+    slot_values: dict[int, str] = {}
+    if isinstance(attr_items, Mapping):
+        raw_pairs = attr_items.items()
+    elif attr_items is not None:
+        raw_pairs = (
+            (item.get("name"), item.get("value"))
+            for item in attr_items
+            if isinstance(item, Mapping)
+        )
+    else:
+        raw_pairs = ()
+
+    for raw_name, raw_val in raw_pairs:
+        name = str(raw_name or "").strip().casefold()
+        match = re.fullmatch(r"bullet point ([1-5])", name)
+        if not match or raw_val is None:
+            continue
+        cleaned_val = " ".join(unescape(re.sub(r"<[^>]*>", " ", str(raw_val))).split())[:180].strip()
+        if cleaned_val:
+            slot_values[int(match.group(1))] = cleaned_val
+
+    merged: list[str] = []
+    seen_cf: set[str] = set()
+    for idx in range(1, max_count + 1):
+        candidate = slot_values.get(idx)
+        if not candidate and idx - 1 < len(cleaned_source):
+            candidate = cleaned_source[idx - 1]
+        if candidate and candidate.casefold() not in seen_cf:
+            seen_cf.add(candidate.casefold())
+            merged.append(candidate)
+
+    if not merged:
+        for fact in fallback_facts:
+            cleaned = " ".join(str(fact or "").split())[:180].strip()
+            if cleaned and cleaned.casefold() not in seen_cf:
+                seen_cf.add(cleaned.casefold())
+                merged.append(cleaned)
+                if len(merged) >= max_count:
+                    break
+    return merged[:max_count]
+
+
+def manual_price_snapshot(
+    manual_price_cents: int,
+    *,
+    otto_price_cents: int | None = None,
+    aftercool_price_cents: int | None = None,
+    standard_amount: str | None = None,
+) -> dict[str, Any]:
+    """Build a verified price snapshot for an operator-entered manual selling price."""
+    if type(manual_price_cents) is not int or manual_price_cents <= 0:
+        raise PreparationError("MANUAL_PRICE_INVALID", "Manual price must be a positive integer in cents.")
+    uvp_cents = calculate_uvp_cents(manual_price_cents)
+    return {
+        "currency": "EUR",
+        "standardPriceAmount": standard_amount or f"{manual_price_cents / 100:.2f}",
+        "ottoStandardPriceCents": otto_price_cents,
+        "aftercoolStartPriceCents": aftercool_price_cents,
+        "originalPriceCents": manual_price_cents,
+        "selectedSource": "OPERATOR_MANUAL_EDIT",
+        "discountCents": 0,
+        "discountedPriceCents": manual_price_cents,
+        "targetPriceCents": manual_price_cents,
+        "targetFractionCents": manual_price_cents % 100,
+        "uvpPriceCents": uvp_cents,
+        "uvpFormula": _UVP_FORMULA,
+        "formula": "OPERATOR_MANUAL_PRICE",
+        "source": "OPERATOR_MANUAL_EDIT",
+    }
 
 
 def _load_context(
@@ -375,11 +505,8 @@ def select_target_image_candidates(
     selected: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw_url, source_ref in raw_candidates:
-        if not isinstance(raw_url, str):
-            continue
-        url = raw_url.strip()
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or url in seen:
+        url = canonicalize_remote_image_url(raw_url)
+        if not url or url in seen:
             continue
         seen.add(url)
         selected.append((url, source_ref))
@@ -423,17 +550,14 @@ def _target_images(
         final_url = url
         refs = [source_ref]
         norm = normalized_images.get(url) if isinstance(normalized_images, Mapping) else None
-        if isinstance(norm, Mapping) and norm.get("upscaled") is True and isinstance(norm.get("normalizedUrl"), str):
-            candidate_norm = norm["normalizedUrl"].strip()
-            parsed_norm = urlsplit(candidate_norm)
-            if (
-                parsed_norm.scheme == "https"
-                and parsed_norm.hostname
-                and not parsed_norm.username
-                and not parsed_norm.password
-            ):
+        if isinstance(norm, Mapping) and isinstance(norm.get("normalizedUrl"), str):
+            candidate_norm = canonicalize_remote_image_url(norm["normalizedUrl"])
+            if candidate_norm:
                 final_url = candidate_norm
-                if IMAGE_NORMALIZER_SOURCE_REF not in refs:
+                if (
+                    (norm.get("upscaled") is True or norm.get("mirrored") is True or norm.get("formatConverted") is True)
+                    and IMAGE_NORMALIZER_SOURCE_REF not in refs
+                ):
                     refs.append(IMAGE_NORMALIZER_SOURCE_REF)
         images.append({"url": final_url, "sourceRefs": refs})
         media_assets.append({"type": "IMAGE", "location": final_url})
@@ -663,23 +787,22 @@ def _build_target_content(
         source_description = " ".join(source_description.split())
     else:
         source_description = ""
-    confirmed_facts = [f"{item['name']}: {item['value']}" for item in attrs
-                       if item["name"].strip().casefold() not in {"marke", "brandid", "brand id"}]
-    prepared_description = source_description
+    from services.categories_repo import BULLET_POINT_ATTR_NAMES, BULLET_POINT_ATTR_SET
+
+    non_otto_attr_names = {"marke", "brandid", "brand id", *BULLET_POINT_ATTR_SET}
+    confirmed_facts = [
+        f"{item['name']}: {item['value']}" for item in attrs
+        if item["name"].strip().casefold() not in non_otto_attr_names
+    ]
+    prepared_description = _truncate_description(source_description)
     if not prepared_description and title and confirmed_facts:
-        prepared_description = f"{title}. " + "; ".join(confirmed_facts[:5])
-    source_bullets = description.get("bulletPoints")
-    bullet_points: list[str] = []
-    if isinstance(source_bullets, list):
-        bullet_points = [
-            " ".join(unescape(re.sub(r"<[^>]*>", " ", item)).split())
-            for item in source_bullets if isinstance(item, str) and item.strip()
-        ]
-    bullet_points = [item for item in bullet_points if item]
-    if not bullet_points:
-        # Keep the number of bullets evidence-driven; do not invent attributes
-        # or create placeholder bullets to satisfy an arbitrary count.
-        bullet_points = confirmed_facts[:5]
+        prepared_description = _truncate_description(f"{title}. " + "; ".join(confirmed_facts[:5]))
+    bullet_points = merge_bullet_points(
+        description.get("bulletPoints"),
+        attrs,
+        fallback_facts=confirmed_facts,
+        max_count=len(BULLET_POINT_ATTR_NAMES),
+    )
 
     target_description = {
         **description,
@@ -692,7 +815,7 @@ def _build_target_content(
              "values": [part.strip() for part in item["value"].split(";") if part.strip()],
              "additional": False}
             for item in attrs
-            if item["name"].strip().casefold() not in {"marke", "brandid", "brand id"}
+            if item["name"].strip().casefold() not in non_otto_attr_names
         ],
     }
     source_pricing = _object(pricing)
@@ -811,12 +934,34 @@ def prepare_operation_revision(
     for label, response in (("OTTO product", otto_product), ("OTTO standard price", otto_prices), ("OTTO fulfillment", fulfillment)):
         if not isinstance(response, Mapping) or response.get("sku") != expected_sku:
             raise PreparationError("OTTO_SKU_MISMATCH", f"{label} did not confirm the observed SKU.")
-    price = price_snapshot_from_sources(
-        account,
-        otto_prices,
-        source_type=str(context["source_type"]),
-        aftercool_price_cents=(aftercool.get("price_cents") if aftercool is not None else None),
-    )
+    saved_edit_price_cents = conn.execute(
+        text(
+            "SELECT price_cents FROM restart_product_edits "
+            "WHERE account=:account AND candidate_episode_id=:id AND data_scope='PRODUCTION'"
+        ),
+        {"account": account, "id": str(context["candidate_episode_id"])},
+    ).scalar_one_or_none()
+    if type(saved_edit_price_cents) is int and saved_edit_price_cents > 0:
+        otto_cents_opt: int | None = None
+        standard_amount_opt: str | None = None
+        try:
+            otto_cents_opt, standard_amount_opt = _standard_price_cents(account, otto_prices)
+        except PreparationError:
+            otto_cents_opt, standard_amount_opt = None, None
+        aftercool_cents_opt = aftercool.get("price_cents") if aftercool is not None else None
+        price = manual_price_snapshot(
+            saved_edit_price_cents,
+            otto_price_cents=otto_cents_opt,
+            aftercool_price_cents=aftercool_cents_opt if context["source_type"] in {"AFTERBUY", "AFTERCOOL"} else None,
+            standard_amount=standard_amount_opt,
+        )
+    else:
+        price = price_snapshot_from_sources(
+            account,
+            otto_prices,
+            source_type=str(context["source_type"]),
+            aftercool_price_cents=(aftercool.get("price_cents") if aftercool is not None else None),
+        )
 
     allowed_types = tuple(approved_evidence_types)
     try:
@@ -856,8 +1001,12 @@ def prepare_operation_revision(
         aftercool=aftercool,
         otto_product=otto_product,
     )
-    target_fulfillment = target_fulfillment_for_origin(
-        account=account, target_sku=target_sku, classification=origin_decision,
+    target_fulfillment = resolve_target_fulfillment(
+        account=account,
+        target_sku=target_sku,
+        source_sku=expected_sku,
+        source_delivery=fulfillment,
+        classification=origin_decision,
     )
     aftercool_identity = None
     if aftercool is not None:
@@ -943,7 +1092,7 @@ def prepare_operation_revision(
     upscaled_entries = [
         dict(entry)
         for entry in (normalized_images.values() if isinstance(normalized_images, Mapping) else ())
-        if isinstance(entry, Mapping) and entry.get("upscaled") is True
+        if isinstance(entry, Mapping) and (entry.get("upscaled") is True or entry.get("formatConverted") is True)
     ]
     if upscaled_entries or any(
         isinstance(image, Mapping) and IMAGE_NORMALIZER_SOURCE_REF in (image.get("sourceRefs") or ())

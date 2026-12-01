@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "OttoRestart Portal Media Bridge",
-  "version": "1.0.0",
+  "version": "1.3.5",
   "description": "Автоматическая синхронизация URL изображений (i.otto.de) из активной сессии OTTO Partner Connect в OttoRestart.",
   "permissions": [
     "scripting",
@@ -11,7 +11,8 @@
   "host_permissions": [
     "https://omt.automatonsoft.de/*",
     "http://localhost:3002/*",
-    "https://*.otto.market/*"
+    "https://*.otto.market/*",
+    "https://i.otto.de/*"
   ],
   "background": {
     "service_worker": "background.js"

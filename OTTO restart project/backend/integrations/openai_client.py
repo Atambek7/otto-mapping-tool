@@ -20,6 +20,68 @@ OPENAI_HOST = "api.openai.com"
 OPENAI_PATH = "/v1/responses"
 MAX_RESPONSE_BYTES = 1_000_000
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+VALID_REASONING_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
+
+@dataclass(frozen=True)
+class AIModelPreset:
+    id: str
+    label: str
+    model: str
+    reasoning_effort: str | None
+    description: str
+
+
+AI_MODEL_PRESETS: tuple[AIModelPreset, ...] = (
+    AIModelPreset(
+        id="gpt-4o-mini",
+        label="GPT-4o mini",
+        model="gpt-4o-mini",
+        reasoning_effort=None,
+        description="Быстрая базовая модель без скрытых reasoning-токенов.",
+    ),
+    AIModelPreset(
+        id="gpt-6-luna:medium",
+        label="GPT-6 Luna (Medium)",
+        model="gpt-6-luna",
+        reasoning_effort="medium",
+        description="GPT-6 Luna со средним уровнем рассуждения (reasoning: medium).",
+    ),
+)
+_PRESETS_BY_ID = {preset.id: preset for preset in AI_MODEL_PRESETS}
+
+
+def is_reasoning_model(model: str) -> bool:
+    normalized = str(model or "").strip().lower()
+    return normalized.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+
+
+def get_ai_model_preset(preset_id: str) -> AIModelPreset | None:
+    return _PRESETS_BY_ID.get(str(preset_id or "").strip())
+
+
+def match_ai_model_preset_id(model: str | None, reasoning_effort: str | None) -> str | None:
+    normalized_model = str(model or "").strip()
+    if not normalized_model:
+        return None
+    normalized_effort = str(reasoning_effort).strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
+    for preset in AI_MODEL_PRESETS:
+        if preset.model == normalized_model and preset.reasoning_effort == normalized_effort:
+            return preset.id
+    return None
+
+
+def serialized_ai_model_presets() -> list[dict[str, object]]:
+    return [
+        {
+            "id": preset.id,
+            "label": preset.label,
+            "model": preset.model,
+            "reasoningEffort": preset.reasoning_effort,
+            "description": preset.description,
+        }
+        for preset in AI_MODEL_PRESETS
+    ]
 
 
 class OpenAIClientError(RuntimeError):
@@ -37,21 +99,27 @@ class OpenAISettings:
     timeout_seconds: int = 30
     max_output_tokens: int = 1200
     max_input_bytes: int = 32_000
+    reasoning_effort: str | None = None
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "OpenAISettings":
         api_key = environment.get("OTTORESTART_OPENAI_API_KEY", "").strip()
         model = environment.get("OTTORESTART_OPENAI_MODEL", "").strip()
+        raw_effort = environment.get("OTTORESTART_OPENAI_REASONING_EFFORT", "").strip().lower()
+        reasoning_effort: str | None = raw_effort or None
         if not api_key:
             raise OpenAIClientError("OPENAI_API_KEY_NOT_CONFIGURED")
         if not _MODEL.fullmatch(model):
             raise OpenAIClientError("OPENAI_MODEL_NOT_CONFIGURED")
+        if reasoning_effort is not None and reasoning_effort not in VALID_REASONING_EFFORTS:
+            raise OpenAIClientError("OPENAI_CONFIGURATION_INVALID")
         return cls(
             api_key=api_key,
             model=model,
             timeout_seconds=_positive_int(environment, "OTTORESTART_OPENAI_TIMEOUT_SECONDS", 30, 1, 120),
-            max_output_tokens=_positive_int(environment, "OTTORESTART_OPENAI_MAX_OUTPUT_TOKENS", 1200, 1, 4096),
+            max_output_tokens=_positive_int(environment, "OTTORESTART_OPENAI_MAX_OUTPUT_TOKENS", 1200, 1, 16384),
             max_input_bytes=_positive_int(environment, "OTTORESTART_OPENAI_MAX_INPUT_BYTES", 32_000, 512, 256_000),
+            reasoning_effort=reasoning_effort,
         )
 
 
@@ -152,22 +220,31 @@ class OpenAIResponsesClient:
                 ]}]
             else:
                 request_input = input_text
-            request_body = json.dumps(
-                {
-                    "model": self.settings.model,
-                    "instructions": instructions,
-                    "input": request_input,
-                    "max_output_tokens": self.settings.max_output_tokens,
-                    "store": False,
-                    "text": {
-                        "format": {
-                            "type": "json_schema",
-                            "name": schema_name,
-                            "strict": True,
-                            "schema": schema,
-                        }
-                    },
+            effective_max_output_tokens = self.settings.max_output_tokens
+            effective_timeout = self.settings.timeout_seconds
+            request_payload: dict[str, object] = {
+                "model": self.settings.model,
+                "instructions": instructions,
+                "input": request_input,
+                "store": False,
+                "text": {
+                    "format": {
+                        "type": "json_schema",
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": schema,
+                    }
                 },
+            }
+            if is_reasoning_model(self.settings.model):
+                if self.settings.reasoning_effort is not None:
+                    request_payload["reasoning"] = {"effort": self.settings.reasoning_effort}
+                if self.settings.reasoning_effort != "none":
+                    effective_max_output_tokens = max(effective_max_output_tokens, 4096)
+                    effective_timeout = max(effective_timeout, 60)
+            request_payload["max_output_tokens"] = effective_max_output_tokens
+            request_body = json.dumps(
+                request_payload,
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=False,
@@ -189,7 +266,7 @@ class OpenAIResponsesClient:
                     "Connection": "close",
                 },
                 request_body,
-                self.settings.timeout_seconds,
+                effective_timeout,
             )
         except OpenAIClientError:
             raise

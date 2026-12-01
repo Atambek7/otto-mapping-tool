@@ -56,5 +56,17 @@ class TestAiTitleValidationAndGuards(unittest.TestCase):
         valid_sofa = "Braunes Ecksofa aus Leder"
         self.assertTrue(validate_title_type_consistency(sofa_orig, valid_sofa))
 
+        self.assertTrue(validate_title_type_consistency("Beiger Sessel Kapadokya", "Loungesessel KAPADOKYA Beige – Polstersessel"))
+        self.assertTrue(validate_title_type_consistency("Couchtisch Eiche", "Loungetisch OSLO – Eiche"))
+
+    def test_system_prompt_enforces_70_char_limit_and_blacklist(self):
+        from services.ai_title_generator import SYSTEM_PROMPT
+
+        self.assertIn("STRICT HARD MAXIMUM: 70 characters", SYSTEM_PROMPT)
+        self.assertNotIn("115 characters", SYSTEM_PROMPT)
+        self.assertIn("MONACO", SYSTEM_PROMPT)
+        self.assertIn("KAPADOKYA", SYSTEM_PROMPT)
+        self.assertIn("umweltfreundlich", SYSTEM_PROMPT)
+
 if __name__ == "__main__":
     unittest.main()

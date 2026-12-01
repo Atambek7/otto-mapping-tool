@@ -12,6 +12,9 @@ DEFAULT_QUEUE = "otto-restart"
 IMPORT_QUEUE = "otto-restart-import"
 QUEUE_BY_JOB_TYPE: dict[str, str] = {
     "import.process": IMPORT_QUEUE,
+    "discovery.scan": IMPORT_QUEUE,
+    "discovery.reconcile": IMPORT_QUEUE,
+    "discovery.enrich": IMPORT_QUEUE,
 }
 
 

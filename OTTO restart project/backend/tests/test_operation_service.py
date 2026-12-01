@@ -744,6 +744,62 @@ class OperationServicePostgresTests(unittest.TestCase):
         self.assertEqual(stored["category"], "FURNITURE_TABLES")
         self.assertEqual(stored["attributes_json"]["syncSnapshot"]["targetPriceCents"], 158099)
 
+        # Backfill missing Bullet Point 1..5 into an existing restart_product_edits row
+        # while preserving any already-filled bullet slot.
+        import json as _json
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO restart_product_edits "
+                    "(account, candidate_episode_id, title, category, attributes_json, created_by, updated_by) "
+                    "VALUES ('XL', :cid, :title, 'FURNITURE_TABLES', CAST(:attrs AS jsonb), 'op', 'op')"
+                ),
+                {
+                    "cid": episode_id,
+                    "title": source_title,
+                    "attrs": _json.dumps({"Farbe": "Gelb", "Bullet Point 1": "Custom Operator Bullet"}),
+                },
+            )
+        with self.engine.connect() as connection:
+            context_with_edit = load_product_sync_context(connection, account="XL", candidate_episode_id=episode_id)
+        bullet_snapshot = build_product_sync_snapshot(
+            context_with_edit,
+            account="XL",
+            otto_product={
+                "sku": context_with_edit["observed_sku"],
+                "ean": context_with_edit["confirmed_ean"],
+                "category": "FURNITURE_TABLES",
+                "productDescription": {
+                    "bulletPoints": ["Made in Europa", "Material: Textil/Holz", "Maße: 250 x 100 x 80 cm"],
+                    "attributes": [{"name": "Material", "values": ["Oak"]}],
+                },
+            },
+            otto_prices={"sku": context_with_edit["observed_sku"], "standardPrice": {"amount": "1600.00", "currency": "EUR"}},
+            aftercool=None,
+            captured_at=datetime.now(timezone.utc),
+        )
+        with self.engine.begin() as connection:
+            apply_product_sync_snapshot(
+                connection,
+                preflight_context=context_with_edit,
+                snapshot=bullet_snapshot,
+                expected_version=None,
+                actor="offline-operator",
+            )
+        with self.engine.connect() as connection:
+            updated_edit = connection.execute(
+                text(
+                    "SELECT attributes_json, version FROM restart_product_edits "
+                    "WHERE account='XL' AND candidate_episode_id=:cid"
+                ),
+                {"cid": episode_id},
+            ).mappings().one()
+        self.assertEqual(updated_edit["version"], 2)
+        self.assertEqual(updated_edit["attributes_json"]["Bullet Point 1"], "Custom Operator Bullet")
+        self.assertEqual(updated_edit["attributes_json"]["Bullet Point 2"], "Material: Textil/Holz")
+        self.assertEqual(updated_edit["attributes_json"]["Bullet Point 3"], "Maße: 250 x 100 x 80 cm")
+        self.assertEqual(updated_edit["attributes_json"]["Farbe"], "Gelb")
+
         source_id, episode_id = self.make_candidate()
         self.mark_source_direct(source_id)
         operation = self.create(episode_id)

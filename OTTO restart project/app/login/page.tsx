@@ -4,7 +4,7 @@ import { Suspense, useState } from "react";
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, Eye, EyeOff, Loader2, Lock, LogIn, User } from "lucide-react";
-import { useTranslation } from "@/features/i18n";
+import { useLocaleText, useTranslation } from "@/features/i18n";
 import logoRed from "@/components/demo/images/otto-logo_red.png";
 import logoBrown from "@/components/demo/images/otto_log_brown.png";
 import "./login.css";
@@ -21,6 +21,7 @@ function LoginFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -169,7 +170,7 @@ function LoginFormContent() {
         </form>
 
         <p className="login-footer-hint">
-          Стандартный доступ: <code>admin</code> / <code>admin</code>
+          {tr("Стандартный доступ:", "Default access:")} <code>admin</code> / <code>admin</code>
         </p>
       </div>
     </div>

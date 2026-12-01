@@ -35,6 +35,7 @@ import type {
   RestartImportRunRowsResponse,
   RestartOverview,
   RestartEvent,
+  RestartEventPage,
   RestartPage,
   RestartPageInfo,
   RestartQueuePage,
@@ -103,6 +104,7 @@ export interface RestartProductEdit {
   title: string;
   category: string;
   attributes: Record<string, string>;
+  priceCents?: number | null;
   version: number;
   updatedBy: string;
   updatedAt: string;
@@ -165,21 +167,99 @@ export class RestartApiClient {
         query: options.query,
         category: options.category,
         titleOver70: options.titleOver70 ? "true" : undefined,
+        newOnly: options.newOnly ? "true" : undefined,
+        publication: options.publication,
+        pinNew: options.pinNew === false ? "false" : undefined,
         sortBy: options.sortBy,
         sortDir: options.sortDir,
         includeMetrics: options.includeMetrics === false ? "false" : undefined,
+        includeAttributes: options.includeAttributes === false ? "false" : undefined,
       },
+    });
+  }
+
+  getProductMetrics(
+    account: RestartAccount,
+    options: { source?: "AFTERCOOL" | "AFTERBUY" | "OTTO_DIRECT"; factoryId?: string; signal?: AbortSignal } = {},
+  ): Promise<NonNullable<RestartProductListResponse["metrics"]>> {
+    return this.request("/products/metrics", {
+      account,
+      signal: options.signal,
+      query: {
+        source: options.source,
+        factoryId: options.factoryId,
+      },
+    });
+  }
+
+  markProductsSeen(
+    account: RestartAccount,
+    options: { candidateIds?: string[]; factoryId?: string; source?: "AFTERCOOL" | "AFTERBUY" | "OTTO_DIRECT" },
+    idempotencyKey: string,
+  ): Promise<{ updatedCount: number }> {
+    return this.request("/products/mark-seen", {
+      method: "POST",
+      account,
+      body: {
+        account,
+        ...(options.candidateIds ? { candidateIds: options.candidateIds } : {}),
+        ...(options.factoryId ? { factoryId: options.factoryId } : {}),
+        ...(options.source ? { source: options.source } : {}),
+      },
+      idempotencyKey,
+    });
+  }
+
+  markProductsAction(
+    account: RestartAccount,
+    action: "sync" | "defaults" | "ai-attributes" | "ai-title" | "assign-ean" | "ai-category" | "drip" | "portal-media",
+    candidateIds: string[],
+    idempotencyKey: string,
+  ): Promise<{ updatedIds: string[]; updatedCount: number; action: string; at: string; by: string }> {
+    return this.request("/products/mark-action", {
+      method: "POST",
+      account,
+      body: {
+        account,
+        action,
+        candidateIds,
+      },
+      idempotencyKey,
     });
   }
 
   listFactories(
     account: RestartAccount,
-    options: { status?: RestartFactoryStatus | "ALL"; sortByNew?: boolean; signal?: AbortSignal } = {},
+    options: { status?: RestartFactoryStatus | "ALL"; sortByNew?: boolean; visibility?: "active" | "hidden" | "all"; signal?: AbortSignal } = {},
   ): Promise<RestartFactoryListResponse> {
     return this.request("/factories", {
       account,
       signal: options.signal,
-      query: { status: options.status, sort_by_new: options.sortByNew ? "true" : "false" },
+      query: { status: options.status, sort_by_new: options.sortByNew ? "true" : "false", visibility: options.visibility },
+    });
+  }
+
+  getWorkMonitor(
+    account: RestartAccount,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<import("./types").RestartWorkMonitorResponse> {
+    return this.request("/factories/work-monitor", {
+      account,
+      signal: options.signal,
+    });
+  }
+
+  setFactoriesVisibility(
+    account: RestartAccount,
+    factoryIds: string[],
+    hidden: boolean,
+    idempotencyKey: string,
+  ): Promise<{ account: RestartAccount; hidden: boolean; updatedIds: string[]; updatedCount: number }> {
+    return this.request("/factories/visibility", {
+      method: "POST",
+      account,
+      body: { account, factoryIds, hidden },
+      idempotencyKey,
     });
   }
 
@@ -213,7 +293,7 @@ export class RestartApiClient {
   }
 
   saveProductEdit(candidateId: string, account: RestartAccount, edit: {
-    title: string; category: string; attributes: Record<string, string>; expectedVersion: number;
+    title: string; category: string; attributes: Record<string, string>; expectedVersion: number; priceCents?: number | null;
   }, idempotencyKey: string): Promise<{ edit: RestartProductEdit }> {
     return this.request(`/products/${encodeURIComponent(candidateId)}/edit`, {
       method: "PUT", account, body: { account, ...edit }, idempotencyKey,
@@ -226,6 +306,15 @@ export class RestartApiClient {
 
   getSettings(account: RestartAccount, signal?: AbortSignal): Promise<RestartSettings> {
     return this.request("/settings", { account, signal });
+  }
+
+  updateAiModel(account: RestartAccount, presetId: string, signal?: AbortSignal): Promise<RestartAiStatus> {
+    return this.request("/settings/ai", {
+      method: "PUT",
+      account,
+      body: { account, presetId },
+      signal,
+    });
   }
 
   getContentDefaults(account: RestartAccount, category: string, signal?: AbortSignal): Promise<RestartContentDefaults> {
@@ -242,10 +331,17 @@ export class RestartApiClient {
     account: RestartAccount,
     sourceTitle: string,
     signal?: AbortSignal,
+    options?: { candidateEpisodeId?: string; category?: string; productDescription?: string },
   ): Promise<RestartTitleSuggestion> {
     return this.request("/ai/title-suggestion", {
       account,
-      body: { account, sourceTitle },
+      body: {
+        account,
+        sourceTitle,
+        ...(options?.candidateEpisodeId ? { candidateEpisodeId: options.candidateEpisodeId } : {}),
+        ...(options?.category ? { category: options.category } : {}),
+        ...(options?.productDescription ? { productDescription: options.productDescription } : {}),
+      },
       signal,
     });
   }
@@ -722,12 +818,17 @@ export class RestartApiClient {
   getDiscoveryCandidates(
     runId: string,
     account: RestartAccount,
-    options: { page?: number; pageSize?: number; signal?: AbortSignal } = {},
+    options: { page?: number; pageSize?: number; onlyCandidates?: boolean; signal?: AbortSignal } = {},
   ): Promise<RestartDiscoveryCandidatesResponse> {
     return this.request(`/scans/${encodeURIComponent(runId)}/candidates`, {
       account,
       signal: options.signal,
-      query: { page: options.page, pageSize: options.pageSize },
+      query: {
+        page: options.page,
+        pageSize: options.pageSize,
+        onlyCandidates:
+          options.onlyCandidates === undefined ? undefined : String(options.onlyCandidates),
+      },
     });
   }
 
@@ -814,11 +915,17 @@ export class RestartApiClient {
     });
   }
 
-  listEvents(account: RestartAccount, options: RestartListOptions = {}): Promise<RestartPage<RestartEvent>> {
+  listEvents(account: RestartAccount, options: RestartListOptions = {}): Promise<RestartEventPage> {
     return this.request("/events", {
       account,
       signal: options.signal,
-      query: { page: options.page, pageSize: options.pageSize, q: options.query },
+      query: {
+        page: options.page,
+        pageSize: options.pageSize,
+        q: options.query,
+        tone: options.tone && options.tone !== "all" ? options.tone : undefined,
+        view: options.view,
+      },
     });
   }
 

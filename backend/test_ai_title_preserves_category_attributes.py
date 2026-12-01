@@ -58,11 +58,13 @@ class TestAiTitlePreservesCategoryAttributes(unittest.TestCase):
             category_id="cat_beds",
             status="Ready"
         ))
-        # Seed 4 ProductAttribute records
+        # Seed 4 ProductAttribute records + Bullet Points
         self.db.add(models.ProductAttribute(product_ean=ean, account_name="JV", attribute_name="Farbe", attribute_value="Grau"))
         self.db.add(models.ProductAttribute(product_ean=ean, account_name="JV", attribute_name="Breite", attribute_value="140"))
         self.db.add(models.ProductAttribute(product_ean=ean, account_name="JV", attribute_name="Liegefläche", attribute_value="140x200"))
         self.db.add(models.ProductAttribute(product_ean=ean, account_name="JV", attribute_name="Material", attribute_value="Stoff"))
+        self.db.add(models.ProductAttribute(product_ean=ean, account_name="JV", attribute_name="Bullet Point 1", attribute_value="Gepolstertes Kopfteil in Grau"))
+        self.db.add(models.ProductAttribute(product_ean=ean, account_name="JV", attribute_name="Bullet Point 2", attribute_value="Mit praktischem Bettkasten"))
         self.db.commit()
 
         import asyncio
@@ -79,6 +81,10 @@ class TestAiTitlePreservesCategoryAttributes(unittest.TestCase):
             )
             self.assertEqual(res["status"], "success")
             self.assertIn(ean, res["updated"])
+            sent_prompt = mock_client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+            self.assertIn("Gepolstertes Kopfteil in Grau", sent_prompt)
+            self.assertIn("Mit praktischem Bettkasten", sent_prompt)
+            self.assertIn("Farbe: Grau", sent_prompt)
 
             # Verify ProductMapping: title updated, but category and status STRICTLY preserved
             pm = self.db.query(models.ProductMapping).filter_by(product_ean=ean, account_name="JV").first()
@@ -87,9 +93,9 @@ class TestAiTitlePreservesCategoryAttributes(unittest.TestCase):
             self.assertEqual(pm.category_id, "cat_beds")
             self.assertEqual(pm.status, "Ready")
 
-            # Verify ProductAttributes: all 4 attributes remain 100% intact
+            # Verify ProductAttributes: all 6 attributes remain 100% intact
             attrs = self.db.query(models.ProductAttribute).filter_by(product_ean=ean, account_name="JV").all()
-            self.assertEqual(len(attrs), 4)
+            self.assertEqual(len(attrs), 6)
             attr_map = {a.attribute_name: a.attribute_value for a in attrs}
             self.assertEqual(attr_map["Farbe"], "Grau")
             self.assertEqual(attr_map["Breite"], "140")

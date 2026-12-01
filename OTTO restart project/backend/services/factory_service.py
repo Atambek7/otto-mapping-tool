@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
@@ -348,9 +349,14 @@ def recalculate_factory(conn: Connection, *, account: str, factory_id: str) -> d
 
 
 def record_routed_candidate(
-    conn: Connection, *, account: str, factory_id: str, factory_name: str | None = None
+    conn: Connection,
+    *,
+    account: str,
+    factory_id: str,
+    factory_name: str | None = None,
+    preserve_coverage_if_synced: bool = False,
 ) -> dict[str, Any]:
-    """Attach a newly resolved candidate to its factory and invalidate old coverage."""
+    """Attach a newly resolved candidate to its factory and preserve already-synced scan coverage when authorized."""
     _check_account(account)
     identity = str(factory_id or "").strip()
     if not identity:
@@ -368,14 +374,26 @@ def record_routed_candidate(
             ),
             {"name": factory_name.strip(), "account": account, "factory_id": identity},
         )
-    conn.execute(
-        text(
-            "UPDATE restart_factories SET candidate_generation=candidate_generation+1, "
-            "updated_at=CURRENT_TIMESTAMP WHERE account=:account AND id=:factory_id "
-            "AND data_scope='PRODUCTION'"
-        ),
-        {"account": account, "factory_id": identity},
-    )
+    if preserve_coverage_if_synced:
+        conn.execute(
+            text(
+                "UPDATE restart_factories SET candidate_generation=candidate_generation+1, "
+                "coverage_generation=CASE WHEN coverage_generation=candidate_generation "
+                "THEN candidate_generation+1 ELSE coverage_generation END, "
+                "updated_at=CURRENT_TIMESTAMP WHERE account=:account AND id=:factory_id "
+                "AND data_scope='PRODUCTION'"
+            ),
+            {"account": account, "factory_id": identity},
+        )
+    else:
+        conn.execute(
+            text(
+                "UPDATE restart_factories SET candidate_generation=candidate_generation+1, "
+                "updated_at=CURRENT_TIMESTAMP WHERE account=:account AND id=:factory_id "
+                "AND data_scope='PRODUCTION'"
+            ),
+            {"account": account, "factory_id": identity},
+        )
     return recalculate_factory(conn, account=account, factory_id=identity)
 
 
@@ -434,6 +452,101 @@ def finish_observation_reduction(
     return results
 
 
+def confirm_account_factory_coverage(
+    conn: Connection,
+    *,
+    account: str,
+    run_id: str,
+    confirmed_at: datetime | None = None,
+    actor: str = "operator",
+    source: str = "BASELINE_CONFIRMED",
+) -> int:
+    """Stamp verified account-level coverage onto production factories and recalculate statuses."""
+    _check_account(account)
+    timestamp = confirmed_at or datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
+        {"lock_name": f"ottorestart-factory-apply:{account}"},
+    )
+    factory_ids = [
+        str(value)
+        for value in conn.execute(
+            text(
+                "SELECT id FROM restart_factories "
+                "WHERE account=:account AND data_scope='PRODUCTION' "
+                "ORDER BY id FOR UPDATE"
+            ),
+            {"account": account},
+        ).scalars().all()
+    ]
+    if not factory_ids:
+        return 0
+    evidence = _json(
+        {
+            "source": source,
+            "runId": str(run_id),
+            "confirmedBy": actor[:128],
+            "confirmedAt": timestamp.isoformat(),
+        }
+    )
+    conn.execute(
+        text(
+            "UPDATE restart_factories "
+            "SET coverage_confirmed_at=:confirmed_at, "
+            "    coverage_generation=candidate_generation, "
+            "    coverage_run_id=CAST(:run_id AS uuid), "
+            "    coverage_evidence_json=CAST(:evidence AS jsonb), "
+            "    updated_at=CURRENT_TIMESTAMP "
+            "WHERE account=:account AND data_scope='PRODUCTION'"
+        ),
+        {
+            "account": account,
+            "confirmed_at": timestamp,
+            "run_id": str(run_id),
+            "evidence": evidence,
+        },
+    )
+    for factory_id in factory_ids:
+        recalculate_factory(conn, account=account, factory_id=factory_id)
+    return len(factory_ids)
+
+
+def set_factories_hidden(
+    conn: Connection,
+    *,
+    account: str,
+    factory_ids: Iterable[str],
+    hidden: bool,
+) -> dict[str, Any]:
+    """Hide or restore production factories without altering history or candidate state."""
+    _check_account(account)
+    ids = sorted({str(value).strip() for value in factory_ids if value and str(value).strip()})
+    if not ids:
+        raise FactoryError("INVALID_FACTORY_ID", "At least one factory ID is required.")
+    updated = [
+        str(value)
+        for value in conn.execute(
+            text(
+                "UPDATE restart_factories "
+                "SET is_hidden=:hidden, updated_at=CURRENT_TIMESTAMP "
+                "WHERE account=:account AND data_scope='PRODUCTION' AND id=ANY(:factory_ids) "
+                "RETURNING id"
+            ),
+            {"account": account, "hidden": bool(hidden), "factory_ids": ids},
+        ).scalars().all()
+    ]
+    if not updated:
+        raise FactoryError("FACTORY_NOT_FOUND", "No production factory exists for this account and ID.")
+    return {
+        "account": account,
+        "hidden": bool(hidden),
+        "updatedIds": sorted(updated),
+        "updatedCount": len(updated),
+    }
+
+
 class FactoryService:
     @staticmethod
     def list_factories(
@@ -445,17 +558,63 @@ class FactoryService:
         _check_account(account)
         rows = conn.execute(
             text(
-                "SELECT id, account, name, "
-                "CASE WHEN status='COMPLETE' AND NOT COALESCE(coverage_confirmed_at >= CURRENT_TIMESTAMP "
-                "- (:max_age * INTERVAL '1 day') AND coverage_generation=candidate_generation, FALSE) "
-                "THEN 'UNKNOWN' ELSE status END AS status, "
-                "first_completed_at, last_completed_at, last_scanned_at, "
-                "projection_json, candidate_generation, coverage_generation, coverage_confirmed_at, coverage_run_id, "
-                "coverage_evidence_json, "
-                "COALESCE(coverage_confirmed_at >= CURRENT_TIMESTAMP - (:max_age * INTERVAL '1 day') "
-                "AND coverage_generation=candidate_generation, FALSE) AS coverage_fresh "
-                "FROM restart_factories WHERE account=:account "
-                "AND data_scope='PRODUCTION' ORDER BY name,id"
+                "WITH drip_batches AS ("
+                "  SELECT b.factory_id, "
+                "         BOOL_OR(b.status IN ('ACTIVE', 'SCHEDULED', 'PAUSED')) AS has_open_batch, "
+                "         BOOL_OR(b.status = 'COMPLETED') AS has_completed_batch, "
+                "         (ARRAY_AGG(b.status ORDER BY CASE b.status "
+                "           WHEN 'ACTIVE' THEN 0 WHEN 'SCHEDULED' THEN 1 WHEN 'PAUSED' THEN 2 "
+                "           WHEN 'DRAFT' THEN 3 WHEN 'COMPLETED' THEN 4 ELSE 5 END, b.updated_at DESC))[1] AS top_batch_status, "
+                "         COALESCE(SUM(bi.open_items), 0) AS drip_open_items, "
+                "         COALESCE(SUM(bi.pub_items), 0) AS drip_pub_items, "
+                "         COALESCE(SUM(bi.total_items), 0) AS drip_total_items "
+                "  FROM restart_batches b "
+                "  LEFT JOIN LATERAL ("
+                "    SELECT COUNT(*) FILTER (WHERE ri.status NOT IN ('PUBLISHED', 'CANCELLED')) AS open_items, "
+                "           COUNT(*) FILTER (WHERE ri.status = 'PUBLISHED') AS pub_items, "
+                "           COUNT(*) AS total_items "
+                "    FROM restart_items ri "
+                "    WHERE ri.batch_id = b.id AND ri.account = b.account AND ri.data_scope = b.data_scope"
+                "  ) bi ON TRUE "
+                "  WHERE b.account = :account AND b.data_scope = 'PRODUCTION' "
+                "    AND b.factory_id IS NOT NULL AND b.status <> 'CANCELLED' "
+                "  GROUP BY b.factory_id"
+                "), "
+                "new_unseen AS ("
+                "  SELECT sp.factory_id, COUNT(*) AS new_unseen_count "
+                "  FROM candidate_episodes ce "
+                "  JOIN source_products sp "
+                "    ON sp.id = ce.source_product_id AND sp.account = ce.account AND sp.data_scope = ce.data_scope "
+                "  LEFT JOIN restart_operations op "
+                "    ON op.account = ce.account AND op.data_scope = 'PRODUCTION' AND op.candidate_episode_id = ce.id "
+                "  WHERE ce.account = :account AND ce.data_scope = 'PRODUCTION' AND ce.episode_state = 'OPEN' "
+                "    AND ce.origin = 'NEW' "
+                "    AND ce.first_detected_at >= CURRENT_TIMESTAMP - INTERVAL '7 days' "
+                "    AND ce.seen_at IS NULL "
+                "    AND COALESCE(op.status, '') NOT IN ('AWAITING_ONLINE', 'PUBLISHED') "
+                "    AND sp.factory_id IS NOT NULL "
+                "  GROUP BY sp.factory_id"
+                ") "
+                "SELECT rf.id, rf.account, rf.name, COALESCE(rf.is_hidden, FALSE) AS is_hidden, "
+                "CASE WHEN rf.status='COMPLETE' AND NOT COALESCE(rf.coverage_confirmed_at >= CURRENT_TIMESTAMP "
+                "- (:max_age * INTERVAL '1 day') AND rf.coverage_generation=rf.candidate_generation, FALSE) "
+                "THEN 'UNKNOWN' ELSE rf.status END AS status, "
+                "rf.first_completed_at, rf.last_completed_at, rf.last_scanned_at, "
+                "rf.projection_json, rf.candidate_generation, rf.coverage_generation, rf.coverage_confirmed_at, rf.coverage_run_id, "
+                "rf.coverage_evidence_json, "
+                "COALESCE(rf.coverage_confirmed_at >= CURRENT_TIMESTAMP - (:max_age * INTERVAL '1 day') "
+                "AND rf.coverage_generation=rf.candidate_generation, FALSE) AS coverage_fresh, "
+                "db.top_batch_status, COALESCE(db.has_open_batch, FALSE) AS has_open_batch, "
+                "COALESCE(db.has_completed_batch, FALSE) AS has_completed_batch, "
+                "COALESCE(db.drip_open_items, 0) AS drip_open_items, "
+                "COALESCE(db.drip_pub_items, 0) AS drip_pub_items, "
+                "COALESCE(db.drip_total_items, 0) AS drip_total_items, "
+                "COALESCE(nu.new_unseen_count, 0) AS new_unseen_count "
+                "FROM restart_factories rf "
+                "LEFT JOIN drip_batches db ON db.factory_id = rf.id "
+                "LEFT JOIN new_unseen nu ON nu.factory_id = rf.id "
+                "WHERE rf.account=:account "
+                "AND rf.data_scope='PRODUCTION' ORDER BY rf.name, rf.id"
             ),
             {"account": account, "max_age": FACTORY_COVERAGE_MAX_AGE_DAYS},
         ).mappings().all()
@@ -465,13 +624,47 @@ class FactoryService:
             status = row["status"]
             if status_filter and status_filter.upper() != "ALL" and status != status_filter.upper():
                 continue
+            total_candidates = int(projection.get("totalCandidates", 0))
+            published_count = int(projection.get("publishedCount", 0))
+            drip_open = int(row.get("drip_open_items") or 0)
+            drip_pub = int(row.get("drip_pub_items") or 0)
+            drip_total = int(row.get("drip_total_items") or 0)
+            new_unseen_count = int(row.get("new_unseen_count") or 0)
+            has_active_drip = bool(row.get("has_open_batch")) and (drip_total == 0 or drip_open > 0)
+            drip_completed = bool(
+                (not has_active_drip)
+                and (
+                    (drip_total > 0 and drip_open == 0 and drip_pub > 0)
+                    or bool(row.get("has_completed_batch"))
+                )
+            )
+            is_complete = status == "COMPLETE" and (total_candidates == 0 or published_count >= total_candidates)
+            touched = bool(drip_total > 0 or published_count > 0 or has_active_drip or drip_completed)
+            if has_active_drip:
+                work_tier = 3
+            elif new_unseen_count > 0:
+                work_tier = 0
+            elif is_complete:
+                work_tier = 3
+            elif not touched:
+                work_tier = 1
+            else:
+                work_tier = 2
             result = {
                 "id": str(row["id"]), "account": account, "name": row["name"], "status": status,
-                "totalCandidates": int(projection.get("totalCandidates", 0)),
-                "publishedCount": int(projection.get("publishedCount", 0)),
+                "isHidden": bool(row["is_hidden"]),
+                "hasActiveDrip": has_active_drip,
+                "dripStatus": row.get("top_batch_status"),
+                "dripCompleted": drip_completed,
+                "dripPublishedCount": drip_pub,
+                "dripTotalCount": drip_total,
+                "touched": touched,
+                "workTier": work_tier,
+                "totalCandidates": total_candidates,
+                "publishedCount": published_count,
                 "readyCount": int(projection.get("readyCount", 0)),
                 "errorCount": int(projection.get("errorCount", 0)),
-                "newCandidatesCount": int(projection.get("newCandidatesCount", 0)),
+                "newCandidatesCount": new_unseen_count,
                 "period3mCount": int(projection.get("period3mCount", 0)),
                 "period12mCount": int(projection.get("period12mCount", 0)),
                 "unresolvedCount": int(projection.get("unresolvedCount", 0)),
@@ -515,3 +708,438 @@ class FactoryService:
             }
             for row in rows
         ]
+
+    @staticmethod
+    def get_work_monitor(conn: Connection, account: str) -> dict[str, Any]:
+        """Account-scoped projection of Afterbuy factories (plus OTTO Direct) with started work."""
+        _check_account(account)
+        now_utc = datetime.now(timezone.utc)
+
+        def _compute_current_day(local_start_date: Any, total_days: Any) -> int | None:
+            if not local_start_date or not total_days:
+                return None
+            try:
+                total = int(total_days)
+                if total <= 0:
+                    return None
+                today = now_utc.date()
+                delta = (today - local_start_date).days + 1
+                return max(1, min(total, delta))
+            except Exception:
+                return None
+
+        def _max_iso(*values: Any) -> str | None:
+            valid = [v for v in values if v is not None]
+            if not valid:
+                return None
+            best = max(valid)
+            return best.isoformat() if hasattr(best, "isoformat") else str(best)
+
+        def _build_item(
+            *,
+            item_id: str,
+            source_type: str,
+            name: str,
+            factory_status: str,
+            is_hidden: bool,
+            total_candidates: int,
+            published_count: int,
+            ready_count: int,
+            error_count: int,
+            period_3m: int,
+            period_12m: int,
+            edited_count: int,
+            ean_assigned_count: int,
+            batch_id: str | None,
+            batch_status: str | None,
+            batch_name: str | None,
+            batch_total_days: int | None,
+            batch_local_start_date: Any,
+            batch_daily_time: Any,
+            batch_timezone: str | None,
+            batch_item_count: int,
+            drip_queued_count: int,
+            drip_published_count: int,
+            drip_failed_count: int,
+            last_activity_at: str | None,
+        ) -> dict[str, Any]:
+            unresolved = max(0, total_candidates - published_count)
+            total_errors = error_count + drip_failed_count
+            if batch_status == "ACTIVE":
+                work_stage = "ACTIVE_DRIP"
+            elif batch_status == "PAUSED":
+                work_stage = "PAUSED_DRIP"
+            elif factory_status == "COMPLETE" or (
+                batch_status == "COMPLETED" and total_candidates > 0 and unresolved == 0
+            ):
+                work_stage = "COMPLETED"
+            else:
+                work_stage = "PREPARATION"
+
+            daily_time_str = None
+            if batch_daily_time is not None:
+                daily_time_str = (
+                    batch_daily_time.strftime("%H:%M")
+                    if hasattr(batch_daily_time, "strftime")
+                    else str(batch_daily_time)[:5]
+                )
+
+            progress_pct = (
+                round((published_count / total_candidates) * 100, 1)
+                if total_candidates > 0
+                else (100.0 if work_stage == "COMPLETED" else 0.0)
+            )
+
+            return {
+                "id": item_id,
+                "account": account,
+                "sourceType": source_type,
+                "name": name,
+                "factoryStatus": factory_status,
+                "workStage": work_stage,
+                "isHidden": is_hidden,
+                "hasErrors": total_errors > 0,
+                "totalCandidates": total_candidates,
+                "publishedCount": published_count,
+                "unresolvedCount": unresolved,
+                "readyCount": ready_count,
+                "errorCount": error_count,
+                "editedCount": edited_count,
+                "eanAssignedCount": ean_assigned_count,
+                "period3mCount": period_3m,
+                "period12mCount": period_12m,
+                "progressPercent": progress_pct,
+                "drip": (
+                    {
+                        "batchId": str(batch_id),
+                        "status": str(batch_status),
+                        "name": batch_name,
+                        "totalDays": int(batch_total_days) if batch_total_days else None,
+                        "currentDay": _compute_current_day(batch_local_start_date, batch_total_days),
+                        "dailyTime": daily_time_str,
+                        "timezone": batch_timezone,
+                        "itemCount": int(batch_item_count or 0),
+                        "queuedCount": int(drip_queued_count or 0),
+                        "publishedCount": int(drip_published_count or 0),
+                        "failedCount": int(drip_failed_count or 0),
+                    }
+                    if batch_id and batch_status
+                    else None
+                ),
+                "lastActivityAt": last_activity_at,
+            }
+
+        factory_rows = conn.execute(
+            text(
+                "WITH ep_agg AS ("
+                "  SELECT sp.factory_id, "
+                "         COUNT(*) AS open_candidates, "
+                "         COUNT(*) FILTER (WHERE ce.period = '3M') AS period_3m, "
+                "         COUNT(*) FILTER (WHERE ce.period = '12M') AS period_12m "
+                "  FROM candidate_episodes ce "
+                "  JOIN source_products sp ON sp.id = ce.source_product_id "
+                "    AND sp.account = ce.account AND sp.data_scope = ce.data_scope "
+                "  WHERE ce.account = :account AND ce.data_scope = 'PRODUCTION' "
+                "    AND ce.episode_state = 'OPEN' "
+                "    AND sp.factory_id IS NOT NULL AND btrim(sp.factory_id) <> '' "
+                "  GROUP BY sp.factory_id"
+                "), "
+                "ops_agg AS ("
+                "  SELECT sp.factory_id, "
+                "         COUNT(*) AS ops_count, "
+                "         COUNT(*) FILTER (WHERE op.status = 'PUBLISHED') AS published_ops, "
+                "         COUNT(*) FILTER (WHERE op.status IN ('READY', 'QUEUED', 'SUBMITTING', 'OTTO_PROCESSING', 'AWAITING_ONLINE')) AS ready_ops, "
+                "         COUNT(*) FILTER (WHERE op.status IN ('NEEDS_REVIEW', 'RECONCILIATION_REQUIRED', 'FAILED')) AS error_ops, "
+                "         MAX(op.updated_at) AS last_op_at "
+                "  FROM restart_operations op "
+                "  JOIN source_products sp ON sp.id = op.source_product_id "
+                "    AND sp.account = op.account AND sp.data_scope = op.data_scope "
+                "  WHERE op.account = :account AND op.data_scope = 'PRODUCTION' "
+                "    AND sp.factory_id IS NOT NULL AND btrim(sp.factory_id) <> '' "
+                "  GROUP BY sp.factory_id"
+                "), "
+                "edits_agg AS ("
+                "  SELECT sp.factory_id, "
+                "         COUNT(DISTINCT pe.candidate_episode_id) AS edited_count, "
+                "         MAX(pe.updated_at) AS last_edit_at "
+                "  FROM restart_product_edits pe "
+                "  JOIN candidate_episodes ce ON ce.id = pe.candidate_episode_id "
+                "    AND ce.account = pe.account AND ce.data_scope = pe.data_scope "
+                "  JOIN source_products sp ON sp.id = ce.source_product_id "
+                "    AND sp.account = ce.account AND sp.data_scope = ce.data_scope "
+                "  WHERE pe.account = :account AND pe.data_scope = 'PRODUCTION' "
+                "    AND sp.factory_id IS NOT NULL AND btrim(sp.factory_id) <> '' "
+                "  GROUP BY sp.factory_id"
+                "), "
+                "ean_agg AS ("
+                "  SELECT sp.factory_id, "
+                "         COUNT(DISTINCT el.source_product_id) AS ean_assigned_count, "
+                "         MAX(el.updated_at) AS last_ean_at "
+                "  FROM ean_links el "
+                "  JOIN source_products sp ON sp.id = el.source_product_id "
+                "    AND sp.account = el.account AND sp.data_scope = el.data_scope "
+                "  WHERE el.account = :account AND el.data_scope = 'PRODUCTION' "
+                "    AND el.deactivated_at IS NULL "
+                "    AND sp.factory_id IS NOT NULL AND btrim(sp.factory_id) <> '' "
+                "  GROUP BY sp.factory_id"
+                "), "
+                "top_batch AS ("
+                "  SELECT DISTINCT ON (b.factory_id) "
+                "         b.factory_id, b.id AS batch_id, b.status AS batch_status, b.name AS batch_name, "
+                "         b.total_days, b.local_start_date, b.daily_time, b.timezone_name, "
+                "         b.item_count AS batch_item_count, b.updated_at AS last_batch_at "
+                "  FROM restart_batches b "
+                "  WHERE b.account = :account AND b.data_scope = 'PRODUCTION' "
+                "    AND b.factory_id IS NOT NULL AND btrim(b.factory_id) <> '' "
+                "    AND b.status <> 'CANCELLED' "
+                "  ORDER BY b.factory_id, "
+                "    CASE b.status "
+                "      WHEN 'ACTIVE' THEN 0 "
+                "      WHEN 'PAUSED' THEN 1 "
+                "      WHEN 'SCHEDULED' THEN 2 "
+                "      WHEN 'DRAFT' THEN 3 "
+                "      WHEN 'COMPLETED' THEN 4 "
+                "      ELSE 5 "
+                "    END, "
+                "    b.updated_at DESC"
+                "), "
+                "batch_items AS ("
+                "  SELECT ri.batch_id, "
+                "         COUNT(*) FILTER (WHERE ri.status IN ('PREPARING', 'SCHEDULED', 'READY_TO_SUBMIT', 'SUBMITTING', 'OTTO_PROCESSING', 'AWAITING_ONLINE')) AS drip_queued_count, "
+                "         COUNT(*) FILTER (WHERE ri.status = 'PUBLISHED') AS drip_published_count, "
+                "         COUNT(*) FILTER (WHERE ri.status IN ('FAILED', 'NEEDS_REVIEW')) AS drip_failed_count "
+                "  FROM restart_items ri "
+                "  JOIN top_batch tb ON tb.batch_id = ri.batch_id "
+                "  WHERE ri.account = :account AND ri.data_scope = 'PRODUCTION' "
+                "  GROUP BY ri.batch_id"
+                ") "
+                "SELECT rf.id, rf.name, COALESCE(rf.is_hidden, FALSE) AS is_hidden, "
+                "       CASE WHEN rf.status = 'COMPLETE' AND NOT COALESCE(rf.coverage_confirmed_at >= CURRENT_TIMESTAMP "
+                "            - (:max_age * INTERVAL '1 day') AND rf.coverage_generation = rf.candidate_generation, FALSE) "
+                "            THEN 'UNKNOWN' ELSE rf.status END AS factory_status, "
+                "       rf.projection_json, rf.last_completed_at, "
+                "       COALESCE(ep.open_candidates, 0) AS open_candidates, "
+                "       COALESCE(ep.period_3m, 0) AS period_3m, "
+                "       COALESCE(ep.period_12m, 0) AS period_12m, "
+                "       COALESCE(o.ops_count, 0) AS ops_count, "
+                "       COALESCE(o.published_ops, 0) AS published_ops, "
+                "       COALESCE(o.ready_ops, 0) AS ready_ops, "
+                "       COALESCE(o.error_ops, 0) AS error_ops, "
+                "       o.last_op_at, "
+                "       COALESCE(e.edited_count, 0) AS edited_count, e.last_edit_at, "
+                "       COALESCE(el.ean_assigned_count, 0) AS ean_assigned_count, el.last_ean_at, "
+                "       tb.batch_id, tb.batch_status, tb.batch_name, tb.total_days, tb.local_start_date, "
+                "       tb.daily_time, tb.timezone_name, COALESCE(tb.batch_item_count, 0) AS batch_item_count, "
+                "       tb.last_batch_at, "
+                "       COALESCE(bi.drip_queued_count, 0) AS drip_queued_count, "
+                "       COALESCE(bi.drip_published_count, 0) AS drip_published_count, "
+                "       COALESCE(bi.drip_failed_count, 0) AS drip_failed_count "
+                "FROM restart_factories rf "
+                "LEFT JOIN ep_agg ep ON ep.factory_id = rf.id "
+                "LEFT JOIN ops_agg o ON o.factory_id = rf.id "
+                "LEFT JOIN edits_agg e ON e.factory_id = rf.id "
+                "LEFT JOIN ean_agg el ON el.factory_id = rf.id "
+                "LEFT JOIN top_batch tb ON tb.factory_id = rf.id "
+                "LEFT JOIN batch_items bi ON bi.batch_id = tb.batch_id "
+                "WHERE rf.account = :account AND rf.data_scope = 'PRODUCTION' "
+                "  AND (tb.batch_id IS NOT NULL OR COALESCE(o.ops_count, 0) > 0 "
+                "       OR COALESCE(e.edited_count, 0) > 0 OR COALESCE(el.ean_assigned_count, 0) > 0) "
+                "  AND (NOT COALESCE(rf.is_hidden, FALSE) OR tb.batch_status IN ('ACTIVE', 'PAUSED'))"
+            ),
+            {"account": account, "max_age": FACTORY_COVERAGE_MAX_AGE_DAYS},
+        ).mappings().all()
+
+        items: list[dict[str, Any]] = []
+        for row in factory_rows:
+            projection = row["projection_json"] or {}
+            total_candidates = int(row["open_candidates"] or projection.get("totalCandidates") or 0)
+            published_count = max(int(projection.get("publishedCount") or 0), int(row["published_ops"] or 0))
+            ready_count = max(int(projection.get("readyCount") or 0), int(row["ready_ops"] or 0))
+            error_count = max(int(projection.get("errorCount") or 0), int(row["error_ops"] or 0))
+            items.append(
+                _build_item(
+                    item_id=str(row["id"]),
+                    source_type="AFTERBUY",
+                    name=str(row["name"] or row["id"]),
+                    factory_status=str(row["factory_status"] or "UNKNOWN"),
+                    is_hidden=bool(row["is_hidden"]),
+                    total_candidates=total_candidates,
+                    published_count=published_count,
+                    ready_count=ready_count,
+                    error_count=error_count,
+                    period_3m=int(row["period_3m"] or projection.get("period3mCount") or 0),
+                    period_12m=int(row["period_12m"] or projection.get("period12mCount") or 0),
+                    edited_count=int(row["edited_count"] or 0),
+                    ean_assigned_count=int(row["ean_assigned_count"] or 0),
+                    batch_id=row["batch_id"],
+                    batch_status=row["batch_status"],
+                    batch_name=row["batch_name"],
+                    batch_total_days=row["total_days"],
+                    batch_local_start_date=row["local_start_date"],
+                    batch_daily_time=row["daily_time"],
+                    batch_timezone=row["timezone_name"],
+                    batch_item_count=int(row["batch_item_count"] or 0),
+                    drip_queued_count=int(row["drip_queued_count"] or 0),
+                    drip_published_count=int(row["drip_published_count"] or 0),
+                    drip_failed_count=int(row["drip_failed_count"] or 0),
+                    last_activity_at=_max_iso(
+                        row["last_batch_at"],
+                        row["last_op_at"],
+                        row["last_edit_at"],
+                        row["last_ean_at"],
+                        row["last_completed_at"],
+                    ),
+                )
+            )
+
+        # Include OTTO_DIRECT catalog as a dedicated row if any work has started there.
+        direct_row = conn.execute(
+            text(
+                "WITH ep AS ("
+                "  SELECT COUNT(*) AS open_candidates, "
+                "         COUNT(*) FILTER (WHERE ce.period = '3M') AS period_3m, "
+                "         COUNT(*) FILTER (WHERE ce.period = '12M') AS period_12m "
+                "  FROM candidate_episodes ce "
+                "  JOIN source_products sp ON sp.id = ce.source_product_id "
+                "    AND sp.account = ce.account AND sp.data_scope = ce.data_scope "
+                "  WHERE ce.account = :account AND ce.data_scope = 'PRODUCTION' "
+                "    AND ce.episode_state = 'OPEN' AND sp.source_type = 'OTTO_DIRECT'"
+                "), "
+                "ops AS ("
+                "  SELECT COUNT(*) AS ops_count, "
+                "         COUNT(*) FILTER (WHERE op.status = 'PUBLISHED') AS published_ops, "
+                "         COUNT(*) FILTER (WHERE op.status IN ('READY', 'QUEUED', 'SUBMITTING', 'OTTO_PROCESSING', 'AWAITING_ONLINE')) AS ready_ops, "
+                "         COUNT(*) FILTER (WHERE op.status IN ('NEEDS_REVIEW', 'RECONCILIATION_REQUIRED', 'FAILED')) AS error_ops, "
+                "         MAX(op.updated_at) AS last_op_at "
+                "  FROM restart_operations op "
+                "  JOIN source_products sp ON sp.id = op.source_product_id "
+                "    AND sp.account = op.account AND sp.data_scope = op.data_scope "
+                "  WHERE op.account = :account AND op.data_scope = 'PRODUCTION' "
+                "    AND sp.source_type = 'OTTO_DIRECT'"
+                "), "
+                "ed AS ("
+                "  SELECT COUNT(DISTINCT pe.candidate_episode_id) AS edited_count, "
+                "         MAX(pe.updated_at) AS last_edit_at "
+                "  FROM restart_product_edits pe "
+                "  JOIN candidate_episodes ce ON ce.id = pe.candidate_episode_id "
+                "    AND ce.account = pe.account AND ce.data_scope = pe.data_scope "
+                "  JOIN source_products sp ON sp.id = ce.source_product_id "
+                "    AND sp.account = ce.account AND sp.data_scope = ce.data_scope "
+                "  WHERE pe.account = :account AND pe.data_scope = 'PRODUCTION' "
+                "    AND sp.source_type = 'OTTO_DIRECT'"
+                "), "
+                "el AS ("
+                "  SELECT COUNT(DISTINCT el.source_product_id) AS ean_assigned_count, "
+                "         MAX(el.updated_at) AS last_ean_at "
+                "  FROM ean_links el "
+                "  JOIN source_products sp ON sp.id = el.source_product_id "
+                "    AND sp.account = el.account AND sp.data_scope = el.data_scope "
+                "  WHERE el.account = :account AND el.data_scope = 'PRODUCTION' "
+                "    AND el.deactivated_at IS NULL AND sp.source_type = 'OTTO_DIRECT'"
+                "), "
+                "tb AS ("
+                "  SELECT b.id AS batch_id, b.status AS batch_status, b.name AS batch_name, "
+                "         b.total_days, b.local_start_date, b.daily_time, b.timezone_name, "
+                "         b.item_count AS batch_item_count, b.updated_at AS last_batch_at "
+                "  FROM restart_batches b "
+                "  WHERE b.account = :account AND b.data_scope = 'PRODUCTION' "
+                "    AND (b.factory_id IS NULL OR btrim(b.factory_id) = '') "
+                "    AND b.status <> 'CANCELLED' "
+                "  ORDER BY CASE b.status "
+                "      WHEN 'ACTIVE' THEN 0 WHEN 'PAUSED' THEN 1 WHEN 'SCHEDULED' THEN 2 "
+                "      WHEN 'DRAFT' THEN 3 WHEN 'COMPLETED' THEN 4 ELSE 5 END, "
+                "    b.updated_at DESC "
+                "  LIMIT 1"
+                "), "
+                "bi AS ("
+                "  SELECT COUNT(*) FILTER (WHERE ri.status IN ('PREPARING', 'SCHEDULED', 'READY_TO_SUBMIT', 'SUBMITTING', 'OTTO_PROCESSING', 'AWAITING_ONLINE')) AS drip_queued_count, "
+                "         COUNT(*) FILTER (WHERE ri.status = 'PUBLISHED') AS drip_published_count, "
+                "         COUNT(*) FILTER (WHERE ri.status IN ('FAILED', 'NEEDS_REVIEW')) AS drip_failed_count "
+                "  FROM restart_items ri "
+                "  JOIN tb ON tb.batch_id = ri.batch_id "
+                "  WHERE ri.account = :account AND ri.data_scope = 'PRODUCTION'"
+                ") "
+                "SELECT ep.open_candidates, ep.period_3m, ep.period_12m, "
+                "       ops.ops_count, ops.published_ops, ops.ready_ops, ops.error_ops, ops.last_op_at, "
+                "       ed.edited_count, ed.last_edit_at, "
+                "       el.ean_assigned_count, el.last_ean_at, "
+                "       tb.batch_id, tb.batch_status, tb.batch_name, tb.total_days, tb.local_start_date, "
+                "       tb.daily_time, tb.timezone_name, COALESCE(tb.batch_item_count, 0) AS batch_item_count, "
+                "       tb.last_batch_at, "
+                "       COALESCE(bi.drip_queued_count, 0) AS drip_queued_count, "
+                "       COALESCE(bi.drip_published_count, 0) AS drip_published_count, "
+                "       COALESCE(bi.drip_failed_count, 0) AS drip_failed_count "
+                "FROM ep, ops, ed, el "
+                "LEFT JOIN tb ON TRUE "
+                "LEFT JOIN bi ON TRUE"
+            ),
+            {"account": account},
+        ).mappings().first()
+
+        if direct_row and (
+            direct_row["batch_id"] is not None
+            or int(direct_row["ops_count"] or 0) > 0
+            or int(direct_row["edited_count"] or 0) > 0
+            or int(direct_row["ean_assigned_count"] or 0) > 0
+        ):
+            direct_total = int(direct_row["open_candidates"] or 0)
+            direct_pub = int(direct_row["published_ops"] or 0)
+            items.append(
+                _build_item(
+                    item_id="direct-otto",
+                    source_type="OTTO_DIRECT",
+                    name="Товары напрямую из OTTO",
+                    factory_status="COMPLETE" if (direct_total > 0 and direct_pub >= direct_total) else "NOT_COMPLETE",
+                    is_hidden=False,
+                    total_candidates=direct_total,
+                    published_count=direct_pub,
+                    ready_count=int(direct_row["ready_ops"] or 0),
+                    error_count=int(direct_row["error_ops"] or 0),
+                    period_3m=int(direct_row["period_3m"] or 0),
+                    period_12m=int(direct_row["period_12m"] or 0),
+                    edited_count=int(direct_row["edited_count"] or 0),
+                    ean_assigned_count=int(direct_row["ean_assigned_count"] or 0),
+                    batch_id=direct_row["batch_id"],
+                    batch_status=direct_row["batch_status"],
+                    batch_name=direct_row["batch_name"],
+                    batch_total_days=direct_row["total_days"],
+                    batch_local_start_date=direct_row["local_start_date"],
+                    batch_daily_time=direct_row["daily_time"],
+                    batch_timezone=direct_row["timezone_name"],
+                    batch_item_count=int(direct_row["batch_item_count"] or 0),
+                    drip_queued_count=int(direct_row["drip_queued_count"] or 0),
+                    drip_published_count=int(direct_row["drip_published_count"] or 0),
+                    drip_failed_count=int(direct_row["drip_failed_count"] or 0),
+                    last_activity_at=_max_iso(
+                        direct_row["last_batch_at"],
+                        direct_row["last_op_at"],
+                        direct_row["last_edit_at"],
+                        direct_row["last_ean_at"],
+                    ),
+                )
+            )
+
+        stage_rank = {"ACTIVE_DRIP": 0, "PAUSED_DRIP": 1, "PREPARATION": 3, "COMPLETED": 4}
+        items.sort(
+            key=lambda item: (
+                2 if (item["workStage"] == "PREPARATION" and item["hasErrors"]) else stage_rank.get(item["workStage"], 5),
+                -(datetime.fromisoformat(item["lastActivityAt"]).timestamp()) if item["lastActivityAt"] else 0.0,
+                item["name"].lower(),
+            )
+        )
+
+        return {
+            "account": account,
+            "generatedAt": now_utc.isoformat(),
+            "summary": {
+                "totalInWork": len(items),
+                "activeDripCount": sum(1 for item in items if item["workStage"] == "ACTIVE_DRIP"),
+                "pausedDripCount": sum(1 for item in items if item["workStage"] == "PAUSED_DRIP"),
+                "preparationCount": sum(1 for item in items if item["workStage"] == "PREPARATION"),
+                "withErrorsCount": sum(1 for item in items if item["hasErrors"]),
+                "completedCount": sum(1 for item in items if item["workStage"] == "COMPLETED"),
+                "totalPublished": sum(item["publishedCount"] for item in items),
+                "totalCandidates": sum(item["totalCandidates"] for item in items),
+            },
+            "items": items,
+        }

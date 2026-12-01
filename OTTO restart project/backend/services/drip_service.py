@@ -6,6 +6,7 @@ scheduled item never submits a product or calls an external service.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
@@ -24,7 +25,7 @@ from services.publication_state import (
 )
 
 MAX_BATCH_ITEMS = 50000
-MAX_DAYS = 30
+MAX_DAYS = 90
 JOB_TYPE = "drip.release_item"
 ITEM_STATUS_GROUPS = {
     "queue": ("PENDING", "BUILDING", "DRAFT", "PREPARING", "QC_PENDING", "READY", "SCHEDULED", "READY_TO_SUBMIT"),
@@ -321,11 +322,23 @@ def _batch_dto(row: Any) -> dict[str, Any]:
     }
 
 
+def _release_idempotency_key(
+    *, batch_id: Any, generation: int, item_id: Any, revision_id: Any, qc_result_id: Any
+) -> str:
+    digest = hashlib.sha256(
+        f"{batch_id}:{generation}:{item_id}:{revision_id}:{qc_result_id}".encode("utf-8")
+    ).hexdigest()[:32]
+    return f"drip-release-{item_id}-{generation}-{digest}"
+
+
 def _enqueue_release(connection: Connection, *, batch: Any, item: Any, now: datetime) -> None:
     generation = int(batch["schedule_generation"])
     enqueue_job(
         connection, account=str(batch["account"]), job_type=JOB_TYPE,
-        idempotency_key=f"drip-release-{batch['id']}-{generation}-{item['id']}-{item['revision_id']}-{item['qc_result_id']}",
+        idempotency_key=_release_idempotency_key(
+            batch_id=batch["id"], generation=generation, item_id=item["id"],
+            revision_id=item["revision_id"], qc_result_id=item["qc_result_id"],
+        ),
         payload={"batchId": str(batch["id"]), "itemId": str(item["id"]),
                  "operationId": str(item["operation_id"]), "revisionId": str(item["revision_id"]),
                  "qcResultId": str(item["qc_result_id"]), "payloadHash": str(item["payload_hash"]).strip(),
@@ -600,8 +613,8 @@ def list_batch_items(
         where += " AND (" + effective_status + ")=:stage"
         params["stage"] = stage
     if day is not None:
-        if type(day) is not int or not 1 <= day <= 60:
-            raise DripError("INVALID_ITEM_DAY", "Drip Feed day must be between 1 and 60.", status=422)
+        if type(day) is not int or not 1 <= day <= 120:
+            raise DripError("INVALID_ITEM_DAY", "Drip Feed day must be between 1 and 120.", status=422)
         where += " AND GREATEST(1,((COALESCE((SELECT manifest.scheduled_at FROM restart_plan_request_items manifest WHERE manifest.request_id=b.plan_request_id AND manifest.account=item.account AND manifest.data_scope=item.data_scope AND manifest.operation_id=item.operation_id LIMIT 1),item.scheduled_at) AT TIME ZONE b.timezone_name)::date - b.local_start_date + 1))=:day"
         params["day"] = day
     if query and query.strip():
@@ -609,17 +622,26 @@ def list_batch_items(
         where += "OR ce.observed_sku ILIKE :query OR sp.aftercool_sku ILIKE :query OR sp.aftercool_ean ILIKE :query "
         where += "OR sp.original_title ILIKE :query OR edit.title ILIKE :query OR rev.content_json->>'title' ILIKE :query)"
         params["query"] = f"%{query.strip()[:100]}%"
-    total = int(connection.execute(
-        text("SELECT COUNT(*) FROM restart_items item JOIN restart_batches b ON b.id=item.batch_id "
-             "AND b.account=item.account AND b.data_scope=item.data_scope JOIN restart_operations op ON op.id=item.operation_id "
-             "AND op.account=item.account AND op.data_scope=item.data_scope " + publication_evidence_joins() + " JOIN candidate_episodes ce "
-             "ON ce.id=op.candidate_episode_id AND ce.account=op.account AND ce.data_scope=op.data_scope "
-             "JOIN source_products sp ON sp.id=op.source_product_id AND sp.account=op.account AND sp.data_scope=op.data_scope "
-             "LEFT JOIN operation_revisions rev ON rev.id=item.revision_id AND rev.operation_id=item.operation_id "
-             "AND rev.account=item.account AND rev.data_scope=item.data_scope LEFT JOIN restart_product_edits edit "
-             "ON edit.candidate_episode_id=ce.id AND edit.account=ce.account AND edit.data_scope=ce.data_scope "
-             f"WHERE {where}"), params,
-    ).scalar_one())
+    has_status_filter = bool(status and status != "all") or bool(stage)
+    has_query_filter = bool(query and query.strip())
+    if not has_status_filter and not has_query_filter and day is None:
+        total = int(connection.execute(
+            text("SELECT COUNT(*) FROM restart_items item "
+                 "WHERE item.batch_id=:batch_id AND item.account=:account AND item.data_scope='PRODUCTION'"),
+            {"batch_id": batch, "account": account},
+        ).scalar_one())
+    else:
+        total = int(connection.execute(
+            text("SELECT COUNT(*) FROM restart_items item JOIN restart_batches b ON b.id=item.batch_id "
+                 "AND b.account=item.account AND b.data_scope=item.data_scope JOIN restart_operations op ON op.id=item.operation_id "
+                 "AND op.account=item.account AND op.data_scope=item.data_scope " + publication_evidence_joins() + " JOIN candidate_episodes ce "
+                 "ON ce.id=op.candidate_episode_id AND ce.account=op.account AND ce.data_scope=op.data_scope "
+                 "JOIN source_products sp ON sp.id=op.source_product_id AND sp.account=op.account AND sp.data_scope=op.data_scope "
+                 "LEFT JOIN operation_revisions rev ON rev.id=item.revision_id AND rev.operation_id=item.operation_id "
+                 "AND rev.account=item.account AND rev.data_scope=item.data_scope LEFT JOIN restart_product_edits edit "
+                 "ON edit.candidate_episode_id=ce.id AND edit.account=ce.account AND edit.data_scope=ce.data_scope "
+                 f"WHERE {where}"), params,
+        ).scalar_one())
     rows = connection.execute(
         text(
             "SELECT item.id,item.batch_id,item.account,item.source_ean,item.row_number,item.operation_id::text,"
@@ -742,13 +764,46 @@ def _cancel_pending_jobs(connection: Connection, *, batch: Any, now: datetime) -
 
 
 def _enqueue_scheduled_items(connection: Connection, *, batch: Any, now: datetime) -> int:
+    from jobs.service import enqueue_jobs_batch
+
     rows = connection.execute(
         text("SELECT * FROM restart_items WHERE batch_id=:batch_id AND account=:account AND data_scope='PRODUCTION' "
              "AND status='SCHEDULED' ORDER BY row_number FOR UPDATE"),
         {"batch_id": batch["id"], "account": batch["account"]},
     ).mappings().all()
-    for item in rows:
-        _enqueue_release(connection, batch=batch, item=item, now=now)
+    if not rows:
+        return 0
+    generation = int(batch["schedule_generation"])
+    entries = [
+        {
+            "idempotency_key": _release_idempotency_key(
+                batch_id=batch["id"],
+                generation=generation,
+                item_id=item["id"],
+                revision_id=item["revision_id"],
+                qc_result_id=item["qc_result_id"],
+            ),
+            "payload": {
+                "batchId": str(batch["id"]),
+                "itemId": str(item["id"]),
+                "operationId": str(item["operation_id"]),
+                "revisionId": str(item["revision_id"]),
+                "qcResultId": str(item["qc_result_id"]),
+                "payloadHash": str(item["payload_hash"]).strip(),
+                "scheduleGeneration": generation,
+            },
+            "available_at": max(item["scheduled_at"], now),
+        }
+        for item in rows
+    ]
+    enqueue_jobs_batch(
+        connection,
+        account=str(batch["account"]),
+        job_type=JOB_TYPE,
+        entries=entries,
+        max_attempts=5,
+        now=now,
+    )
     return len(rows)
 
 

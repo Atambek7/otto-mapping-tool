@@ -14,6 +14,10 @@ BRAND_KEYS = {"brandId", "BrandId", "Marke"}
 DEFAULT_VAT = "FULL"
 DEFAULT_CURRENCY = "EUR"
 DEFAULT_PACKING_UNIT_COUNT = 1
+DEFAULT_TEXT_ATTR_MAX_LEN = 2000
+SHORT_TEXT_ATTR_LIMITS = {
+    "modellbezeichnung": 70,
+}
 
 PUBLIC_BASE_URL = os.getenv(
     "PUBLIC_BASE_URL",
@@ -537,7 +541,14 @@ def _build_attributes_and_bullets(
             allowed_map = {str(a).strip().lower(): str(a).strip() for a in allowed}
         numeric_specs = get_numeric_attributes_for_category(target_cat)
 
-    from services.okb_sync import clean_dimension_value, DIMENSION_ATTR_NAMES
+    from services.okb_sync import (
+        clean_dimension_value,
+        remap_length_width_to_width_depth,
+        DIMENSION_ATTR_NAMES,
+    )
+
+    if allowed:
+        raw_attrs = remap_length_width_to_width_depth(raw_attrs, allowed)
 
     attributes: list[dict[str, Any]] = []
     bullet_dict: dict[int, str] = {}
@@ -601,8 +612,8 @@ def _build_attributes_and_bullets(
                 cleaned_vals.append(c)
             values = cleaned_vals
         else:
-            # Non-numeric text attributes must not exceed Otto limit of 70 characters
-            values = [_truncate_text_safely(v, 70) for v in values if _truncate_text_safely(v, 70)]
+            max_len = SHORT_TEXT_ATTR_LIMITS.get(key_str.lower(), DEFAULT_TEXT_ATTR_MAX_LEN)
+            values = [_truncate_text_safely(v, max_len) for v in values if _truncate_text_safely(v, max_len)]
 
         if not values:
             continue

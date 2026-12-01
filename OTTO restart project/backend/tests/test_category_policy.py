@@ -35,7 +35,7 @@ class CategoryPolicyTests(unittest.TestCase):
         self.assertEqual({a['name'] for a in package if a['recommended']},
                          {a['name'] for a in frontend if a['recommended']})
         self.assertEqual({a['name'] for a in package if a['required']}, {'Marke', 'Relevanz Gefahrgut'})
-        self.assertEqual({a['name'] for a in package if a['recommended']}, {'Farbe'})
+        self.assertEqual({a['name'] for a in package if a['recommended']}, {'Farbe', *repo.BULLET_POINT_ATTR_NAMES})
         self.assertNotIn('Garantie', {a['name'] for a in package})
         self.assertEqual(next(a for a in package if a['name'] == 'Farbe')['allowedValues'], ['Rot', 'Blau'])
 

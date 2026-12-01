@@ -468,7 +468,7 @@ class OttoApiExecutor(BasePublishExecutor):
         # a concise German title (<= 70 chars) via GPT-4o-mini so it meets OTTO's strict productLine limit.
         import asyncio
         import logging
-        from ..ai_title_generator import resolve_openai_key, generate_single_ai_title
+        from ..ai_title_generator import resolve_openai_key, generate_single_ai_title, load_title_context_map
         from ..categories_service import resolve_category_names
 
         items_needing_ai = []
@@ -481,6 +481,8 @@ class OttoApiExecutor(BasePublishExecutor):
             openai_api_key = resolve_openai_key(db=db)
             cat_ids = {m.category_id for _, m in items_needing_ai if m.category_id}
             cat_names = resolve_category_names(cat_ids, db) if cat_ids else {}
+            acc_str = plan.account_name.value if hasattr(plan.account_name, "value") else str(plan.account_name or "JV")
+            title_context_map = load_title_context_map(db, acc_str, [m.product_ean for _, m in items_needing_ai])
 
             async def run_ai_title_safety_net():
                 sem_ai = asyncio.Semaphore(10)
@@ -498,8 +500,20 @@ class OttoApiExecutor(BasePublishExecutor):
                         m.last_error = item.error_message
                         return
 
+                    ctx_data = title_context_map.get(ean, {})
+                    af_desc = (aftercool_product_map.get(ean) or {}).get("description")
+                    from ..ai_model_config import resolve_ai_model_preset
+                    active_ai_preset = resolve_ai_model_preset(db=db, account=account)
                     async with sem_ai:
-                        new_title = await generate_single_ai_title(openai_api_key, curr_title, category_name=cat_name)
+                        new_title = await generate_single_ai_title(
+                            openai_api_key,
+                            curr_title,
+                            category_name=cat_name,
+                            bullet_points=ctx_data.get("bullet_points"),
+                            attributes=ctx_data.get("attributes"),
+                            description=af_desc,
+                            model_preset=active_ai_preset,
+                        )
                         if new_title and len(new_title) <= 70:
                             m.product_name = new_title
                             m.has_ai_title = True
@@ -775,6 +789,7 @@ class OttoApiExecutor(BasePublishExecutor):
                     if mapping:
                         mapping.published_at = now_utc
                         mapping.status = "Published"
+                        mapping.needs_republish = False
                     published_count += 1
             elif status_code == 202:
                 # Asynchronous task accepted by Otto:

@@ -606,7 +606,7 @@ class OttoMarketClientTests(unittest.TestCase):
             client(FakeTransport()).get_update_task("not-a-uuid")
         self.assertEqual(raised.exception.code, "INVALID_TASK_ID")
         with self.assertRaises(OttoApiError) as raised:
-            client(FakeTransport()).list_marketplace_status({"sku": "sku-1"}, max_pages=101)
+            client(FakeTransport()).list_marketplace_status({"sku": "sku-1"}, max_pages=201)
         self.assertEqual(raised.exception.code, "INVALID_PAGE_LIMIT")
 
 

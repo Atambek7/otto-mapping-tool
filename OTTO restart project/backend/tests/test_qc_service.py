@@ -347,6 +347,56 @@ class QCPolicyTests(unittest.TestCase):
         verified = evaluate_qc(snapshot)
         self.assertEqual(verified.outcome, "PASSED_AUTO")
 
+    def test_qc_blocks_unencoded_image_urls_bad_types_multivalue_and_otto_limits(self):
+        # 1. Unencoded space in image URL
+        s1 = valid_snapshot()
+        s1["revision"]["content"]["images"] = [
+            {"url": "https://varvara.de/35/Set 3 tlg.JPG", "sourceRefs": ["OTTO:/v5/products/old-sku"]}
+        ]
+        s1["revision"]["payload"]["images"] = s1["revision"]["content"]["images"]
+        s1["revision"]["payload"]["ottoProductPayload"]["mediaAssets"] = [
+            {"type": "IMAGE", "location": "https://varvara.de/35/Set 3 tlg.JPG"}
+        ]
+        s1["revision"]["payloadHash"] = canonical_hash(s1["revision"]["payload"])
+        d1 = evaluate_qc(s1)
+        self.assertEqual(d1.outcome, "BLOCKED")
+        self.assertIn("IMAGE_URL_INVALID", {i.code for i in d1.issues})
+
+        # 2. Numeric type invalid + multiValue=False with semicolon
+        s2 = valid_snapshot()
+        s2["revision"]["sourceSnapshot"]["categorySchema"]["attributes"].extend([
+            {"name": "Belastbarkeit maximal", "required": False, "legal": False, "type": "FLOAT", "multiValue": False, "allowedValues": None},
+            {"name": "Anzahl Sitzkissen", "required": False, "legal": False, "type": "INTEGER", "multiValue": False, "allowedValues": None},
+            {"name": "Farbe", "required": False, "legal": False, "type": "STRING", "multiValue": False, "allowedValues": ["Braun", "Grau"]},
+        ])
+        s2["revision"]["content"]["attributes"].extend([
+            {"name": "Belastbarkeit maximal", "value": "140 Kg", "sourceRefs": ["OTTO:/v5/products/old-sku"], "origin": "OTTO_SOURCE"},
+            {"name": "Anzahl Sitzkissen", "value": "4,00", "sourceRefs": ["OTTO:/v5/products/old-sku"], "origin": "OTTO_SOURCE"},
+            {"name": "Farbe", "value": "Braun; Grau", "sourceRefs": ["OTTO:/v5/products/old-sku"], "origin": "OTTO_SOURCE"},
+        ])
+        s2["revision"]["payload"]["attributes"] = s2["revision"]["content"]["attributes"]
+        s2["revision"]["payloadHash"] = canonical_hash(s2["revision"]["payload"])
+        d2 = evaluate_qc(s2)
+        self.assertEqual(d2.outcome, "BLOCKED")
+        codes2 = {i.code for i in d2.issues}
+        self.assertIn("ATTRIBUTE_TYPE_INVALID", codes2)
+        self.assertIn("ATTRIBUTE_MULTI_VALUE_NOT_ALLOWED", codes2)
+
+        # 3. Description > 2000, >5 bullets, prohibited env claim, and invalid logistics
+        s3 = valid_snapshot()
+        pkg = s3["revision"]["payload"]["ottoProductPayload"]
+        pkg["productDescription"]["description"] = "A" * 2001
+        pkg["productDescription"]["bulletPoints"] = ["b1", "b2", "b3", "b4", "b5", "umweltfreundlich"]
+        pkg["logistics"] = {"packingUnitCount": 1, "packingUnits": [{"weight": 0, "width": 10, "height": 10, "length": 10}]}
+        s3["revision"]["payloadHash"] = canonical_hash(s3["revision"]["payload"])
+        d3 = evaluate_qc(s3)
+        self.assertEqual(d3.outcome, "BLOCKED")
+        codes3 = {i.code for i in d3.issues}
+        self.assertIn("OTTO_DESCRIPTION_TOO_LONG", codes3)
+        self.assertIn("OTTO_BULLET_POINTS_INVALID", codes3)
+        self.assertIn("OTTO_PROHIBITED_ENVIRONMENTAL_CLAIM", codes3)
+        self.assertIn("OTTO_LOGISTICS_INVALID", codes3)
+
 
 if __name__ == "__main__":
     unittest.main()

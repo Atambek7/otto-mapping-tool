@@ -12,7 +12,7 @@ import { GlobalImportProgressBar } from "@/components/layout/global-import-progr
 import { RestartAccountProvider } from "@/features/state/restart-account";
 import { RestartTimezoneProvider } from "@/features/state/restart-timezone";
 import { clearCsrfToken, getCsrfToken } from "@/features/auth/csrf-client";
-import { useTranslation, setAppLanguage } from "@/features/i18n";
+import { useTranslation, useLocaleText, setAppLanguage } from "@/features/i18n";
 
 export function RestartShell({ children }: { children: ReactNode }) {
   return (
@@ -26,6 +26,7 @@ export function RestartShell({ children }: { children: ReactNode }) {
 
 function ShellContent({ children }: { children: ReactNode }) {
   const { t, i18n } = useTranslation();
+  const { tr } = useLocaleText();
   const router = useRouter();
   const pathname = usePathname();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -129,14 +130,14 @@ function ShellContent({ children }: { children: ReactNode }) {
 
   return (
     <div className="restart-app" data-theme={theme}>
-      {navigationPending ? <div className="restart-route-progress" role="status" aria-live="polite"><span className="restart-route-progress-bar" /><span className="restart-route-progress-label">Загружаем раздел OttoRestart…</span></div> : null}
+      {navigationPending ? <div className="restart-route-progress" role="status" aria-live="polite"><span className="restart-route-progress-bar" /><span className="restart-route-progress-label">{tr("Загружаем раздел OttoRestart…", "Loading OttoRestart section…")}</span></div> : null}
       <RestartSidebar desktopHidden={sidebarHidden} mobileOpen={mobileMenuOpen} onNavigate={handleSidebarNavigation} />
-      {mobileMenuOpen ? <button className="restart-nav-scrim" type="button" aria-label="Закрыть навигацию" onClick={() => setMobileMenuOpen(false)} /> : null}
+      {mobileMenuOpen ? <button className="restart-nav-scrim" type="button" aria-label={tr("Закрыть навигацию", "Close navigation")} onClick={() => setMobileMenuOpen(false)} /> : null}
       <main className="restart-main">
         <header className="restart-topbar">
           <div className="topbar-context">
-            <button className="icon-button mobile-nav-toggle" type="button" aria-label={mobileMenuOpen ? "Закрыть меню" : "Открыть меню"} aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen((open) => !open)}>{mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}</button>
-            <button className="icon-button desktop-sidebar-toggle" type="button" aria-label={sidebarHidden ? "Показать боковую панель" : "Скрыть боковую панель"} title={sidebarHidden ? "Показать боковую панель" : "Скрыть боковую панель"} aria-controls="restart-navigation" aria-expanded={!sidebarHidden} onClick={() => setSidebarHidden((hidden) => !hidden)}>{sidebarHidden ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>
+            <button className="icon-button mobile-nav-toggle" type="button" aria-label={mobileMenuOpen ? tr("Закрыть меню", "Close menu") : tr("Открыть меню", "Open menu")} aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen((open) => !open)}>{mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}</button>
+            <button className="icon-button desktop-sidebar-toggle" type="button" aria-label={sidebarHidden ? tr("Показать боковую панель", "Show sidebar") : tr("Скрыть боковую панель", "Hide sidebar")} title={sidebarHidden ? tr("Показать боковую панель", "Show sidebar") : tr("Скрыть боковую панель", "Hide sidebar")} aria-controls="restart-navigation" aria-expanded={!sidebarHidden} onClick={() => setSidebarHidden((hidden) => !hidden)}>{sidebarHidden ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>
             <span className="topbar-brand-label">OttoRestart</span>
             <span className="topbar-divider" />
             <span>{t("nav.catalogManagement")}</span>
@@ -165,7 +166,7 @@ function ShellContent({ children }: { children: ReactNode }) {
             </button>
             <div className="topbar-search-slot">{searchOpen ? <form className="topbar-search-form" onSubmit={submitSearch}><input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") setSearchOpen(false); }} placeholder={t("topbar.searchPlaceholder")} aria-label={t("common.search")} /><button type="submit" aria-label={t("common.search")}><Search size={15} /></button></form> : <button className="icon-button" type="button" aria-label={t("common.search")} onClick={() => setSearchOpen(true)}><Search size={17} /></button>}</div>
             <Link className="icon-button" href="/library" title="OTTO Library" aria-label="OTTO Library"><Bell size={17} /></Link>
-            <details className="topbar-help"><summary className="icon-button help-button" aria-label="Справка"><CircleHelp size={17} /></summary><div className="topbar-help-popover"><strong>OttoRestart</strong><span>{t("welcome.heroSubtitle")}</span><Link href="/settings">{t("nav.settings")}</Link></div></details>
+            <details className="topbar-help"><summary className="icon-button help-button" aria-label={tr("Справка", "Help")}><CircleHelp size={17} /></summary><div className="topbar-help-popover"><strong>OttoRestart</strong><span>{t("welcome.heroSubtitle")}</span><Link href="/settings">{t("nav.settings")}</Link></div></details>
             <button
               className="icon-button logout-button"
               type="button"

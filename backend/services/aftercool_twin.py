@@ -14,7 +14,39 @@ _FACTORY_MAP_TIMESTAMP: float = 0.0
 FACTORY_MAP_TTL: float = 120.0  # 2 minutes cache TTL
 
 _FACTORY_ITEMS_CACHE: Dict[str, Tuple[float, Dict[str, str]]] = {}
+_FACTORY_EAN_TO_NAME_CACHE: Dict[str, Tuple[float, Dict[str, str]]] = {}
+_FACTORY_PRODUCT_INDEX_CACHE: Dict[str, Tuple[float, Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]] = {}
 FACTORY_ITEMS_TTL: float = 180.0  # 3 minutes items cache TTL
+
+
+def _normalize_price(val: Any) -> Optional[str]:
+    if val is None or val == "":
+        return None
+    clean = (
+        str(val)
+        .replace("€", "")
+        .replace("EUR", "")
+        .replace("eur", "")
+        .replace(" ", "")
+        .replace(",", ".")
+        .strip()
+    )
+    try:
+        num = float(clean)
+        if num <= 0:
+            return None
+        return f"{num:.2f}"
+    except (ValueError, TypeError):
+        return None
+
+
+def _normalize_image_key(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    clean = str(url).split("?", 1)[0].strip().rstrip("/")
+    if not clean:
+        return None
+    return clean.rsplit("/", 1)[-1].lower() or None
 
 
 def _normalize_name(name: str) -> str:
@@ -153,14 +185,126 @@ async def get_factory_product_map(factory_id: str, account: str, force_refresh: 
     from services.aftercool_service import iter_products
 
     name_to_ean = {}
+    ean_to_name = {}
+    by_name: Dict[str, List[Dict[str, Any]]] = {}
+    by_ean: Dict[str, Dict[str, Any]] = {}
     # Do not cache a partial name map when a later page fails.
     async for page in iter_products(fid, account=acc, dataset="lister", page_size=500):
         for product in page:
             if product.name:
-                name_to_ean[_normalize_title(product.name)] = product.ean
+                norm_name = _normalize_title(product.name)
+                name_to_ean[norm_name] = product.ean
+                if product.ean:
+                    ean_to_name[product.ean] = product.name
+                    entry = {
+                        "ean": product.ean,
+                        "name": product.name,
+                        "price": _normalize_price(
+                            getattr(product, "price_af", None) or getattr(product, "price", None)
+                        ),
+                        "image_key": _normalize_image_key(getattr(product, "image_url", None)),
+                    }
+                    by_name.setdefault(norm_name, []).append(entry)
+                    by_ean[product.ean] = entry
 
     _FACTORY_ITEMS_CACHE[cache_key] = (now, name_to_ean)
+    _FACTORY_EAN_TO_NAME_CACHE[cache_key] = (now, ean_to_name)
+    _FACTORY_PRODUCT_INDEX_CACHE[cache_key] = (now, by_name, by_ean)
     return name_to_ean
+
+
+async def get_factory_product_index(
+    factory_id: str, account: str, force_refresh: bool = False
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
+    """
+    Returns (by_name, by_ean) for all products in the given factory:
+      - by_name: normalized_name -> list of {ean, name, price, image_key}
+      - by_ean: ean -> {ean, name, price, image_key}
+    Preserves duplicate-title products so twin matching can disambiguate by price and image.
+    """
+    fid = str(factory_id).strip()
+    acc = str(account).upper().strip()
+    cache_key = f"{acc}:{fid}"
+    now = time.time()
+
+    if not force_refresh and cache_key in _FACTORY_PRODUCT_INDEX_CACHE:
+        cached_time, by_name, by_ean = _FACTORY_PRODUCT_INDEX_CACHE[cache_key]
+        if now - cached_time < FACTORY_ITEMS_TTL:
+            return by_name, by_ean
+
+    await get_factory_product_map(fid, acc, force_refresh=force_refresh)
+    cached = _FACTORY_PRODUCT_INDEX_CACHE.get(cache_key)
+    if cached:
+        return cached[1], cached[2]
+    return {}, {}
+
+
+def match_twin_candidate(
+    candidates: List[Dict[str, Any]],
+    src_price: Optional[str] = None,
+    src_image_key: Optional[str] = None,
+    used_target_eans: Optional[set] = None,
+) -> Optional[str]:
+    """
+    Selects the exact twin EAN from candidates sharing the same normalized title.
+    Disambiguation order:
+      1. Single candidate -> immediate match.
+      2. Exact (price + image_key) match.
+      3. Exact image_key match.
+      4. Exact price match (title + price).
+      5. First unused candidate if still tied.
+    """
+    if not candidates:
+        return None
+
+    pool = [c for c in candidates if not used_target_eans or c["ean"] not in used_target_eans]
+    if not pool:
+        pool = candidates
+
+    if len(pool) == 1:
+        return pool[0]["ean"]
+
+    norm_price = _normalize_price(src_price)
+    norm_img = _normalize_image_key(src_image_key) if src_image_key and "/" in str(src_image_key) else (
+        str(src_image_key).lower() if src_image_key else None
+    )
+
+    if norm_price and norm_img:
+        both = [c for c in pool if c.get("price") == norm_price and c.get("image_key") == norm_img]
+        if both:
+            return both[0]["ean"]
+
+    if norm_img:
+        by_img = [c for c in pool if c.get("image_key") == norm_img]
+        if by_img:
+            return by_img[0]["ean"]
+
+    if norm_price:
+        by_price = [c for c in pool if c.get("price") == norm_price]
+        if by_price:
+            return by_price[0]["ean"]
+
+    return pool[0]["ean"]
+
+
+async def get_factory_ean_to_name_map(factory_id: str, account: str, force_refresh: bool = False) -> Dict[str, str]:
+    """
+    Returns mapping: ean -> original Aftercool product name for all products in the given factory.
+    Useful when local DB product_name was edited (manually or via AI) before cross-account twin matching.
+    """
+    fid = str(factory_id).strip()
+    acc = str(account).upper().strip()
+    cache_key = f"{acc}:{fid}"
+    now = time.time()
+
+    if not force_refresh and cache_key in _FACTORY_EAN_TO_NAME_CACHE:
+        cached_time, cached_data = _FACTORY_EAN_TO_NAME_CACHE[cache_key]
+        if now - cached_time < FACTORY_ITEMS_TTL:
+            return cached_data
+
+    await get_factory_product_map(fid, acc, force_refresh=force_refresh)
+    cached = _FACTORY_EAN_TO_NAME_CACHE.get(cache_key)
+    return cached[1] if cached else {}
 
 
 async def resolve_twin_product(

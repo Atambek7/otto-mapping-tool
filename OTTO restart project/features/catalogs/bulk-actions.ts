@@ -27,31 +27,42 @@ function sourceAttributes(product: RestartProduct): Record<string, string> {
   return attributes;
 }
 
-function requireEditable(product: RestartProduct, account: RestartAccount): void {
-  if (product.account !== account) throw new Error("Карточка относится к другому аккаунту.");
+function requireEditable(product: RestartProduct, account: RestartAccount, isEn = false): void {
+  if (product.account !== account) {
+    throw new Error(isEn ? "This listing belongs to a different account." : "Карточка относится к другому аккаунту.");
+  }
   if (product.operationStatus && !["DRAFT", "PREPARING", "QC_PENDING", "NEEDS_REVIEW", "READY"].includes(product.operationStatus)) {
-    throw new Error("Карточка уже в очереди, отправлена или закрыта. Правки недоступны.");
+    throw new Error(
+      isEn
+        ? "This listing is already queued, submitted, or closed. Editing is unavailable."
+        : "Карточка уже в очереди, отправлена или закрыта. Правки недоступны.",
+    );
   }
 }
 
 export async function buildBulkProposal(
   api: RestartApiClient, action: Exclude<CatalogBulkAction, "assign-ean">,
-  candidateId: string, account: RestartAccount, signal?: AbortSignal,
+  candidateId: string, account: RestartAccount, signal?: AbortSignal, isEn = false,
 ): Promise<BulkContentProposal> {
   const [product, { edit }] = await Promise.all([
     api.getProduct(candidateId, account, signal), api.getProductEdit(candidateId, account, signal),
   ]);
-  requireEditable(product, account);
+  requireEditable(product, account, isEn);
   const before: EditableProductContent = edit
     ? { title: edit.title, category: edit.category, attributes: { ...sourceAttributes(product), ...edit.attributes } }
     : { title: product.title ?? "", category: product.category ?? "", attributes: sourceAttributes(product) };
   const after = { ...before, attributes: { ...before.attributes } };
   if (action === "ai-title") {
-    after.title = (await api.suggestTitle(account, before.title, signal)).title;
+    after.title = (await api.suggestTitle(account, before.title, signal, {
+      candidateEpisodeId: candidateId,
+      category: before.category,
+    })).title;
   } else if (action === "ai-category") {
     after.category = (await api.suggestCategory(candidateId, account, signal)).category;
   } else if (action === "ai-attributes") {
-    if (!before.category) throw new Error("Сначала выберите и сохраните категорию товара.");
+    if (!before.category) {
+      throw new Error(isEn ? "Select and save a product category first." : "Сначала выберите и сохраните категорию товара.");
+    }
     const result = await api.suggestAttributes(candidateId, account, before.category, before.attributes, signal);
     for (const item of result.attributes) {
       const existing = Object.keys(after.attributes).find((name) => name.toLocaleLowerCase() === item.name.toLocaleLowerCase());
@@ -60,9 +71,13 @@ export async function buildBulkProposal(
       }
     }
   } else {
-    if (!before.category) throw new Error("Сначала выберите и сохраните категорию товара.");
+    if (!before.category) {
+      throw new Error(isEn ? "Select and save a product category first." : "Сначала выберите и сохраните категорию товара.");
+    }
     const defaults = await api.getContentDefaults(account, before.category, signal);
-    if (defaults.account !== account) throw new Error("Defaults получены для другого аккаунта.");
+    if (defaults.account !== account) {
+      throw new Error(isEn ? "Defaults were returned for a different account." : "Defaults получены для другого аккаунта.");
+    }
     for (const [name, value] of Object.entries(defaults.attributes)) {
       const existingName = Object.keys(after.attributes).find((key) => key.toLowerCase() === name.toLowerCase());
       if (defaults.accountAttributeNames.includes(name)) {
@@ -74,7 +89,10 @@ export async function buildBulkProposal(
     }
   }
   const changes: BulkContentProposal["changes"] = [];
-  for (const [field, previous, next] of [["Название", before.title, after.title], ["Категория", before.category, after.category]]) {
+  for (const [field, previous, next] of [
+    [isEn ? "Title" : "Название", before.title, after.title],
+    [isEn ? "Category" : "Категория", before.category, after.category],
+  ]) {
     if (previous !== next) changes.push({ field, before: previous, after: next });
   }
   for (const name of new Set([...Object.keys(before.attributes), ...Object.keys(after.attributes)])) {
@@ -91,10 +109,10 @@ export async function saveBulkProposal(api: RestartApiClient, proposal: BulkCont
 }
 
 export async function assignSelectedEan(
-  api: RestartApiClient, candidateId: string, account: RestartAccount, key: string, signal?: AbortSignal,
+  api: RestartApiClient, candidateId: string, account: RestartAccount, key: string, signal?: AbortSignal, isEn = false,
 ): Promise<string> {
   const product = await api.getProduct(candidateId, account, signal);
-  requireEditable(product, account);
+  requireEditable(product, account, isEn);
   if (product.newEan) return product.newEan;
   const operation = product.operationId && product.operationVersion
     ? { id: product.operationId, version: product.operationVersion }

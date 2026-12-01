@@ -10,6 +10,7 @@ import {
   Send,
 } from "lucide-react";
 import { useRestartAccount } from "@/features/state/restart-account";
+import { useLocaleText } from "@/features/i18n";
 
 interface DripFeedModalProps {
   factoryId: string;
@@ -28,6 +29,7 @@ export function DripFeedModal({
   onSuccess,
   selectedEans,
 }: DripFeedModalProps) {
+  const { tr } = useLocaleText();
   const { account } = useRestartAccount();
   const [days, setDays] = useState<number>(7);
   const [dailyTime, setDailyTime] = useState<string>("08:00");
@@ -54,14 +56,14 @@ export function DripFeedModal({
             </div>
             <div>
               <div className="drip-modal-header-heading">
-                <h3 id="drip-modal-title">Публикация Drip Feed</h3>
+                <h3 id="drip-modal-title">{tr("Публикация Drip Feed", "Drip Feed publishing")}</h3>
                 <span className="drip-queue-account-badge">{account} Möbel</span>
               </div>
               <p className="drip-queue-subtitle">
-                Каталог: <strong>{factoryName || factoryId}</strong>
+                {tr("Каталог:", "Catalog:")} <strong>{factoryName || factoryId}</strong>
                 {selectedEans && selectedEans.length > 0 && (
                   <span className="drip-selected-badge">
-                    {" "}· выбрано: {selectedEans.length} шт.
+                    {" "}· {tr("выбрано:", "selected:")} {selectedEans.length} {tr("шт.", "pcs.")}
                   </span>
                 )}
               </p>
@@ -72,7 +74,7 @@ export function DripFeedModal({
             type="button"
             onClick={onClose}
             className="drip-queue-close-btn"
-            aria-label="Закрыть"
+            aria-label={tr("Закрыть", "Close")}
           >
             <X size={18} />
           </button>
@@ -84,13 +86,13 @@ export function DripFeedModal({
           <div>
             <div className="drip-section-header">
               <SlidersHorizontal size={14} />
-              <span>Параметры расписания</span>
+              <span>{tr("Параметры расписания", "Schedule settings")}</span>
             </div>
 
             <div className="drip-param-grid">
               {/* Duration Days */}
               <div className="drip-param-card">
-                <label className="drip-param-label">Продолжительность (дней)</label>
+                <label className="drip-param-label">{tr("Продолжительность (дней)", "Duration (days)")}</label>
                 <div className="drip-days-pill-row">
                   {[3, 5, 7, 14].map((d) => (
                     <button
@@ -106,40 +108,40 @@ export function DripFeedModal({
                 <input
                   type="number"
                   min="1"
-                  max="30"
+                  max="90"
                   value={days}
                   onChange={(e) =>
-                    setDays(Math.max(1, Math.min(30, parseInt(e.target.value) || 1)))
+                    setDays(Math.max(1, Math.min(90, parseInt(e.target.value) || 1)))
                   }
                   className="drip-input-number"
-                  placeholder="Своё число дней"
+                  placeholder={tr("Своё число дней", "Custom days")}
                 />
               </div>
 
               {/* Time */}
               <div className="drip-param-card">
-                <label className="drip-param-label">Ежедневное время старта</label>
+                <label className="drip-param-label">{tr("Ежедневное время старта", "Daily start time")}</label>
                 <input
                   type="time"
                   value={dailyTime}
                   onChange={(e) => setDailyTime(e.target.value)}
                   className="drip-input-time"
                 />
-                <span className="drip-param-hint">Часовой пояс: Europe/Berlin</span>
+                <span className="drip-param-hint">{tr("Часовой пояс: Europe/Berlin", "Timezone: Europe/Berlin")}</span>
               </div>
 
               {/* Delivery Channel */}
               <div className="drip-param-card">
-                <label className="drip-param-label">Канал выгрузки</label>
+                <label className="drip-param-label">{tr("Канал выгрузки", "Delivery channel")}</label>
                 <select
                   value={executorType}
                   onChange={(e) => setExecutorType(e.target.value)}
                   className="drip-select-channel"
                 >
-                  <option value="otto_api">Прямой OTTO API</option>
-                  <option value="batch_file">Экспортный CSV/ZIP пакет</option>
+                  <option value="otto_api">{tr("Прямой OTTO API", "Direct OTTO API")}</option>
+                  <option value="batch_file">{tr("Экспортный CSV/ZIP пакет", "CSV/ZIP export package")}</option>
                 </select>
-                <span className="drip-param-hint">Отправка карточек с валидацией</span>
+                <span className="drip-param-hint">{tr("Отправка карточек с валидацией", "Send validated listings")}</span>
               </div>
             </div>
 
@@ -151,12 +153,12 @@ export function DripFeedModal({
                   checked={antiCollisionEnabled}
                   onChange={(e) => setAntiCollisionEnabled(e.target.checked)}
                 />
-                <span>Защита от коллизий между аккаунтами (JV ↔ XL)</span>
+                <span>{tr("Защита от коллизий между аккаунтами (JV ↔ XL)", "Cross-account collision protection (JV ↔ XL)")}</span>
               </label>
 
               {antiCollisionEnabled && (
                 <div className="drip-stagger-row">
-                  <span>Смещение публикации для одинаковых карточек:</span>
+                  <span>{tr("Смещение публикации для одинаковых карточек:", "Publishing stagger for matching listings:")}</span>
                   <div className="drip-stagger-buttons">
                     {[1, 2, 3, 5].map((d) => (
                       <button
@@ -165,7 +167,7 @@ export function DripFeedModal({
                         onClick={() => setStaggerDays(d)}
                         className={`stagger-btn ${staggerDays === d ? "active" : ""}`}
                       >
-                        {d}д
+                        {d}{tr("д", "d")}
                       </button>
                     ))}
                   </div>
@@ -178,25 +180,25 @@ export function DripFeedModal({
           <div>
             <div className="drip-section-header">
               <TableProperties size={14} />
-              <span>Распределение по дням</span>
+              <span>{tr("Распределение по дням", "Daily distribution")}</span>
             </div>
 
             <div className="drip-dist-grid">
               <div className="drip-dist-card">
-                <span className="label">Всего товаров</span>
+                <span className="label">{tr("Всего товаров", "Total products")}</span>
                 <span className="val">24</span>
               </div>
               <div className="drip-dist-card">
-                <span className="label">Готовы к выгрузке</span>
+                <span className="label">{tr("Готовы к выгрузке", "Ready to publish")}</span>
                 <span className="val text-success">24</span>
               </div>
               <div className="drip-dist-card">
-                <span className="label">В среднем в день</span>
-                <span className="val text-accent">{Math.round(24 / days)} шт./день</span>
+                <span className="label">{tr("В среднем в день", "Average per day")}</span>
+                <span className="val text-accent">{Math.round(24 / days)} {tr("шт./день", "pcs/day")}</span>
               </div>
               <div className="drip-dist-card">
-                <span className="label">Первый запуск</span>
-                <span className="val">Завтра в {dailyTime}</span>
+                <span className="label">{tr("Первый запуск", "First run")}</span>
+                <span className="val">{tr("Завтра в", "Tomorrow at")} {dailyTime}</span>
               </div>
             </div>
           </div>
@@ -205,7 +207,7 @@ export function DripFeedModal({
         {/* Footer */}
         <div className="drip-modal-footer">
           <button type="button" onClick={onClose} className="drip-queue-btn-close">
-            Отмена
+            {tr("Отмена", "Cancel")}
           </button>
           <button
             type="button"
@@ -216,7 +218,7 @@ export function DripFeedModal({
             className="drip-modal-submit-btn"
           >
             <Send size={13} />
-            <span>Создать расписание Drip Feed</span>
+            <span>{tr("Создать расписание Drip Feed", "Create Drip Feed schedule")}</span>
           </button>
         </div>
       </div>

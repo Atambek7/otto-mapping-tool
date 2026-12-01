@@ -1,21 +1,30 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from database import get_db
 from models import User
 import auth
+from services.ai_model_config import (
+    get_ai_model_preset,
+    is_valid_ai_model_preset,
+    list_ai_model_presets,
+    resolve_ai_model_preset,
+)
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
 class UserSettingsUpdate(BaseModel):
     openai_api_key: Optional[str] = None
+    ai_model_preset: Optional[str] = None
 
 class UserSettingsResponse(BaseModel):
     username: str
     has_openai_key: bool
     openai_api_key_masked: Optional[str] = None
+    ai_model_preset: str
+    available_ai_models: List[Dict[str, Any]] = []
 
 def mask_key(key: Optional[str]) -> Optional[str]:
     if not key:
@@ -25,15 +34,19 @@ def mask_key(key: Optional[str]) -> Optional[str]:
     return f"{key[:4]}...{key[-4:]}"
 
 @router.get("/me", response_model=UserSettingsResponse)
-def get_my_settings(current_user: User = Depends(auth.get_current_user)):
+def get_my_settings(db: Session = Depends(get_db), current_user: User = Depends(auth.get_current_user)):
+    preset = resolve_ai_model_preset(db=db, user=current_user)
     return {
         "username": current_user.username,
         "has_openai_key": bool(current_user.openai_api_key),
-        "openai_api_key_masked": mask_key(current_user.openai_api_key)
+        "openai_api_key_masked": mask_key(current_user.openai_api_key),
+        "ai_model_preset": preset.id,
+        "available_ai_models": list_ai_model_presets(),
     }
 
 @router.post("/me", response_model=UserSettingsResponse)
 def update_my_settings(payload: UserSettingsUpdate, db: Session = Depends(get_db), current_user: User = Depends(auth.get_current_user)):
+    changed = False
     if payload.openai_api_key is not None:
         val = payload.openai_api_key.strip()
         new_key = val if val else None
@@ -50,16 +63,36 @@ def update_my_settings(payload: UserSettingsUpdate, db: Session = Depends(get_db
                     s = models.AccountSettings(account_name=acc)
                     db.add(s)
                 s.openai_api_key = new_key
+        changed = True
 
+    if payload.ai_model_preset is not None:
+        preset_id = payload.ai_model_preset.strip()
+        if not is_valid_ai_model_preset(preset_id):
+            raise HTTPException(status_code=400, detail=f"Неподдерживаемая модель ИИ: {preset_id}")
+        current_user.ai_model_preset = preset_id
+        import models
+        for acc in ("JV", "XL"):
+            s = db.query(models.AccountSettings).filter_by(account_name=acc).first()
+            if not s:
+                s = models.AccountSettings(account_name=acc)
+                db.add(s)
+            s.ai_model_preset = preset_id
+        changed = True
+
+    if changed:
         db.commit()
-        import sync_users
-        sync_users.dump_users_to_json()
+        if payload.openai_api_key is not None:
+            import sync_users
+            sync_users.dump_users_to_json()
         db.refresh(current_user)
-        
+
+    preset = resolve_ai_model_preset(db=db, user=current_user)
     return {
         "username": current_user.username,
         "has_openai_key": bool(current_user.openai_api_key),
-        "openai_api_key_masked": mask_key(current_user.openai_api_key)
+        "openai_api_key_masked": mask_key(current_user.openai_api_key),
+        "ai_model_preset": preset.id,
+        "available_ai_models": list_ai_model_presets(),
     }
 
 @router.post("/check-key")

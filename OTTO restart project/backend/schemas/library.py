@@ -62,6 +62,9 @@ class LibraryLinkDTO(ContractModel):
     latest_marketplace_observation: dict[str, Any] | None = Field(alias="latestMarketplaceObservation")
     processing_confirmed: bool = Field(alias="processingConfirmed")
     online_confirmed: bool = Field(alias="onlineConfirmed")
+    historical_source: str | None = Field(default=None, alias="historicalSource")
+    old_price_cents: int | None = Field(default=None, alias="oldPriceCents")
+    target_price_cents: int | None = Field(default=None, alias="targetPriceCents")
     availability: dict[str, Any]
 
 

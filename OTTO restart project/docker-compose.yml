@@ -23,7 +23,7 @@ services:
     image: redis:7-alpine
     profiles: ["workers", "scheduler"]
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     networks:
       - ottorestart
     healthcheck:
@@ -150,7 +150,17 @@ services:
       OTTORESTART_MANUAL_IMPORTS_AFTER: ${OTTORESTART_MANUAL_IMPORTS_AFTER:-}
       OTTORESTART_WORKER_ID: restart-celery-worker
       OTTORESTART_JOB_TYPES: ${OTTORESTART_JOB_TYPES:-}
-    command: ["celery", "-A", "jobs.celery_app:app", "worker", "-Q", "otto-restart", "--loglevel=INFO", "--concurrency=1", "--without-gossip", "--without-mingle"]
+    command: ["celery", "-A", "jobs.celery_app:app", "worker", "-Q", "otto-restart", "--loglevel=INFO", "--concurrency=${OTTORESTART_WORKER_CONCURRENCY:-3}", "--without-gossip", "--without-mingle"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, socket, sys; procs=[open(f'/proc/{p}/cmdline','rb').read() for p in os.listdir('/proc') if p.isdigit()]; assert any(b'celery' in c and b'worker' in c for c in procs); s=socket.create_connection(('restart_redis',6379),timeout=3); s.sendall(b'*1\\r\\n$4\\r\\nPING\\r\\n'); assert b'PONG' in s.recv(64); s.close()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
     depends_on:
       restart_db:
         condition: service_healthy
@@ -176,12 +186,22 @@ services:
       OTTORESTART_CELERY_BROKER_URL: redis://restart_redis:6379/0
       OTTORESTART_MANUAL_IMPORTS_AFTER: ${OTTORESTART_MANUAL_IMPORTS_AFTER:-}
       OTTORESTART_WORKER_ID: restart-import-worker
-      OTTORESTART_JOB_TYPES: import.process
+      OTTORESTART_JOB_TYPES: import.process,discovery.scan,discovery.reconcile,discovery.enrich
       OTTORESTART_IMPORT_CONCURRENCY: ${OTTORESTART_IMPORT_CONCURRENCY:-2}
       OTTORESTART_OTTO_READ_INTERVAL_SECONDS: ${OTTORESTART_OTTO_READ_INTERVAL_SECONDS:-0.30}
       OTTORESTART_AFTERCOOL_READ_INTERVAL_SECONDS: ${OTTORESTART_AFTERCOOL_READ_INTERVAL_SECONDS:-0.20}
       OTTORESTART_OTTO_SNAPSHOT_DIR: /app/snapshots
     command: ["celery", "-A", "jobs.celery_app:app", "worker", "-Q", "otto-restart-import", "--loglevel=INFO", "--concurrency=1", "--without-gossip", "--without-mingle"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, socket; procs=[open(f'/proc/{p}/cmdline','rb').read() for p in os.listdir('/proc') if p.isdigit()]; assert any(b'celery' in c and b'worker' in c for c in procs); s=socket.create_connection(('restart_redis',6379),timeout=3); s.sendall(b'*1\\r\\n$4\\r\\nPING\\r\\n'); assert b'PONG' in s.recv(64); s.close()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
     depends_on:
       restart_db:
         condition: service_healthy
@@ -208,6 +228,16 @@ services:
       OTTORESTART_JOB_TYPES: ${OTTORESTART_JOB_TYPES:-}
       OTTORESTART_DISPATCH_INTERVAL_SECONDS: ${OTTORESTART_DISPATCH_INTERVAL_SECONDS:-2}
     command: ["python", "-m", "jobs.dispatcher_loop"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os; from sqlalchemy import create_engine, text; procs=[open(f'/proc/{p}/cmdline','rb').read() for p in os.listdir('/proc') if p.isdigit()]; assert any(b'jobs.dispatcher_loop' in c for c in procs); e=create_engine(os.environ['OTTORESTART_DATABASE_URL']); conn=e.connect(); assert conn.execute(text('SELECT 1')).scalar()==1; conn.close(); e.dispose()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     depends_on:
       restart_db:
         condition: service_healthy
@@ -231,6 +261,16 @@ services:
       OTTORESTART_MANUAL_IMPORTS_AFTER: ${OTTORESTART_MANUAL_IMPORTS_AFTER:-}
       OTTORESTART_DISCOVERY_SCHEDULE_ENABLED: ${OTTORESTART_DISCOVERY_SCHEDULE_ENABLED:-false}
     command: ["celery", "-A", "jobs.celery_app:app", "beat", "--loglevel=INFO", "--schedule=/tmp/otto-restart-celerybeat-schedule"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os; procs=[open(f'/proc/{p}/cmdline','rb').read() for p in os.listdir('/proc') if p.isdigit()]; assert any(b'celery' in c and b'beat' in c for c in procs)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
     depends_on:
       restart_db:
         condition: service_healthy

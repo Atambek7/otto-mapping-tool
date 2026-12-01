@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { useLocaleText } from "@/features/i18n";
 
 export interface HoverImagePreviewState {
   url: string;
@@ -24,6 +25,7 @@ interface ImageHoverPreviewProps {
 }
 
 export function ImageHoverPreview({ preview }: ImageHoverPreviewProps) {
+  const { tr } = useLocaleText();
   const [mounted, setMounted] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [imgError, setImgError] = useState(false);
@@ -111,14 +113,14 @@ export function ImageHoverPreview({ preview }: ImageHoverPreviewProps) {
           {!imgError ? (
             <img
               src={preview.url}
-              alt={preview.name || "Превью товара"}
+              alt={preview.name || tr("Превью товара", "Product preview")}
               className="hover-preview-img"
               loading="eager"
               onError={() => setImgError(true)}
             />
           ) : (
             <div style={{ color: "var(--color-ink-muted, #718096)", fontSize: "12px", textAlign: "center", padding: "12px" }}>
-              Фото недоступно
+              {tr("Фото недоступно", "Photo unavailable")}
             </div>
           )}
         </div>

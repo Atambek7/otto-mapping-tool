@@ -3,15 +3,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
-  Activity,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
   Clock,
-  Database,
-  FileText,
+  ExternalLink,
+  Eye,
+  Image as ImageIcon,
   Layers,
-  ShieldCheck,
+  Link2,
+  Loader2,
+  RefreshCw,
+  Sliders,
+  Sparkles,
   Tag,
+  XCircle,
 } from "lucide-react";
 import {
   defaultLibraryFilters,
@@ -24,39 +31,28 @@ import {
   LibraryToolbar,
   type LibraryFilters,
 } from "@/components/catalogs/library-operations";
+import { ProductDrawer } from "@/components/catalogs/product-drawer";
 import { ApiState } from "@/components/api-state";
 import { useRestartAccount } from "@/features/state/restart-account";
 import { useRestartTimezone } from "@/features/state/restart-timezone";
-import { useTranslation } from "@/features/i18n";
+import { useLocaleText, useTranslation, type SupportedLanguage } from "@/features/i18n";
+import { presentRestartEvent, type EventIconKind } from "@/features/catalogs/event-presenter";
+import { toCatalogProductItem } from "@/features/catalogs/use-catalog-products";
+import type { CatalogProductItem } from "@/features/catalogs/types";
 import { RestartApiClient, RestartApiError } from "@/features/api/client";
 import type {
   RestartEanEntry,
   RestartAvailabilityAction,
   RestartEvent,
+  RestartEventSummary,
+  RestartEventTone,
+  RestartEventView,
   RestartLibraryLink,
   RestartPageInfo,
 } from "@/features/api/types";
 
 const api = new RestartApiClient();
 type LibraryTab = "links" | "pool" | "history";
-
-function getEventIcon(eventType: string) {
-  switch (eventType) {
-    case "EAN_POOL_IMPORTED":
-      return <Database size={16} />;
-    case "EAN_ASSIGNED":
-      return <Tag size={16} />;
-    case "RESTART_QC_COMPLETED":
-      return <ShieldCheck size={16} />;
-    case "RESTART_REVISION_CREATED":
-      return <FileText size={16} />;
-    case "DRIP_BATCH_DRAFT_CREATED":
-    case "DRIP_DISPATCHED":
-      return <Layers size={16} />;
-    default:
-      return <Activity size={16} />;
-  }
-}
 
 function getPoolStatusLabel(status: string | undefined, t: (key: string) => string): string {
   switch (status?.toUpperCase()) {
@@ -107,51 +103,6 @@ function getProvenanceLabel(provenance: string | undefined, t: (key: string) => 
   }
 }
 
-function formatEventMeta(event: RestartEvent, t: (key: string, opts?: any) => string): string {
-  if (event.eventType === "EAN_POOL_IMPORTED") {
-    const count = (event.metadata?.count as number) ?? 5;
-    const rawStatus = (event.metadata?.status as string) ?? "AVAILABLE";
-    const status = getPoolStatusLabel(rawStatus, t);
-    return t("library.sublinePoolImported", { count, status });
-  }
-  if (event.eventType === "EAN_ASSIGNED") {
-    return t("library.sublineLinkCreated");
-  }
-  if (event.eventType.startsWith("RESTART_QC")) {
-    return t("library.sublineQcCompleted");
-  }
-  if (event.eventType.startsWith("DRIP_")) {
-    return t("library.sublineDripDispatched");
-  }
-  if (event.eventType.startsWith("OTTO_AVAILABILITY_")) {
-    const action = event.metadata?.action === "QUANTITY" ? t("library.stock")
-      : event.metadata?.action === "DELIVERY_INFORMATION" ? t("library.delivery") : "";
-    const resolution = event.metadata?.resolution === "APPLIED" ? t("library.resolutionApplied")
-      : event.metadata?.resolution === "NOT_APPLIED" ? t("library.resolutionNotApplied") : "";
-    const details = [action, resolution].filter(Boolean);
-    if (event.metadata?.retryNumber) details.push(t("library.retryNumber", { count: event.metadata.retryNumber }));
-    if (event.metadata?.httpStatus) details.push(`HTTP ${event.metadata.httpStatus}`);
-    if (event.metadata?.previousHttpStatus) details.push(`HTTP ${event.metadata.previousHttpStatus}`);
-    if (event.metadata?.errorCode) details.push(String(event.metadata.errorCode));
-    if (event.metadata?.previousErrorCode) details.push(String(event.metadata.previousErrorCode));
-    if (event.metadata?.evidenceReference) details.push(`${t("library.evidence")}: ${String(event.metadata.evidenceReference).slice(0, 160)}`);
-    if (event.metadata?.reason) details.push(String(event.metadata.reason).slice(0, 240));
-    return details.join(" · ") || `${event.entityType} · ${event.entityId ?? ""}`;
-  }
-  if (event.entityId && !event.entityId.includes("T")) {
-    return `${event.entityType} · ID: ${event.entityId} · Scope: PRODUCTION`;
-  }
-  return `${event.entityType} · Scope: PRODUCTION`;
-}
-
-function formatEventSummary(event: RestartEvent, t: (key: string, opts?: any) => string): string {
-  if (event.eventType === "EAN_POOL_IMPORTED") {
-    const count = (event.metadata?.count as number) ?? 5;
-    return t("library.eventAddedEanPool", { count });
-  }
-  return event.summary;
-}
-
 function PoolPage({ items }: { items: RestartEanEntry[] }) {
   const { formatDate } = useRestartTimezone();
   const { t } = useTranslation();
@@ -173,58 +124,251 @@ function PoolPage({ items }: { items: RestartEanEntry[] }) {
   ) : <ApiState kind="empty" title={t("library.emptyPool")} description={t("library.emptyPoolDesc")} />;
 }
 
-function HistoryPage({ items }: { items: RestartEvent[] }) {
+function renderPresentedEventIcon(kind: EventIconKind) {
+  switch (kind) {
+    case "online":
+      return <Sparkles size={16} />;
+    case "check":
+      return <CheckCircle2 size={16} />;
+    case "error":
+      return <XCircle size={16} />;
+    case "warning":
+      return <AlertTriangle size={16} />;
+    case "progress":
+    case "sync":
+      return <RefreshCw size={16} />;
+    case "queue":
+      return <Clock size={16} />;
+    case "media":
+      return <ImageIcon size={16} />;
+    case "ean":
+      return <Tag size={16} />;
+    case "plan":
+      return <Layers size={16} />;
+    case "settings":
+      return <Sliders size={16} />;
+    case "review":
+      return <Eye size={16} />;
+    default:
+      return <Clock size={16} />;
+  }
+}
+
+const HISTORY_TONE_FILTERS: Array<{ id: RestartEventTone | "all"; key: string }> = [
+  { id: "all", key: "library.historyFilterAll" },
+  { id: "success", key: "library.historyFilterSuccess" },
+  { id: "error", key: "library.historyFilterError" },
+  { id: "progress", key: "library.historyFilterProgress" },
+  { id: "info", key: "library.historyFilterInfo" },
+  { id: "settings", key: "library.historyFilterSettings" },
+];
+
+function HistoryPage({
+  items,
+  summary,
+  viewMode,
+  onSelectView,
+  toneFilter,
+  onSelectTone,
+  openingProductId,
+  onOpenProduct,
+  onShowLinkByEan,
+}: {
+  items: RestartEvent[];
+  summary: RestartEventSummary | null;
+  viewMode: RestartEventView;
+  onSelectView: (view: RestartEventView) => void;
+  toneFilter: RestartEventTone | "all";
+  onSelectTone: (tone: RestartEventTone | "all") => void;
+  openingProductId: string | null;
+  onOpenProduct: (candidateEpisodeId: string) => void;
+  onShowLinkByEan: (ean: string) => void;
+}) {
   const { formatEventTime } = useRestartTimezone();
-  const { t } = useTranslation();
-  return items.length ? (
-    <div className="library-history-container">
-      {items.map((event) => {
-        const timeInfo = formatEventTime(event.createdAt);
-        return (
-          <div key={event.id} className="library-history-item">
-            <div className="library-history-left">
-              <div className="library-history-icon-box">
-                {getEventIcon(event.eventType)}
-              </div>
-              <div className="library-history-details">
-                <div className="library-history-headline">
-                  <span className="library-history-title">{formatEventSummary(event, t)}</span>
-                  <span className="library-history-type-pill">{event.eventType}</span>
+  const { t, i18n } = useTranslation();
+  const lang: SupportedLanguage = i18n.language === "en" ? "en" : "ru";
+
+  return (
+    <div className="library-history-wrap">
+      <div className="library-history-toolbar-row">
+        <div className="library-history-view-toggle" role="group" aria-label={t("library.tabHistory")}>
+          <button
+            type="button"
+            onClick={() => onSelectView("important")}
+            className={`library-history-view-btn${viewMode === "important" ? " is-active" : ""}`}
+          >
+            <span>{t("library.historyViewImportant")}</span>
+            {summary ? <span className="library-history-filter-count">{summary.importantCount}</span> : null}
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectView("all")}
+            className={`library-history-view-btn${viewMode === "all" ? " is-active" : ""}`}
+          >
+            <span>{t("library.historyViewAll")}</span>
+            {summary ? <span className="library-history-filter-count">{summary.allCount}</span> : null}
+          </button>
+        </div>
+        <span className="library-history-view-hint">
+          {viewMode === "important" ? t("library.historyViewHintImportant") : t("library.historyViewHintAll")}
+        </span>
+      </div>
+
+      <div className="library-history-filters" role="group" aria-label={t("library.tabHistory")}>
+        {HISTORY_TONE_FILTERS.map((chip) => {
+          const active = toneFilter === chip.id;
+          const count = summary?.toneCounts?.[chip.id];
+          return (
+            <button
+              key={chip.id}
+              type="button"
+              onClick={() => onSelectTone(chip.id)}
+              className={`library-history-filter-chip is-tone-${chip.id}${active ? " is-active" : ""}`}
+            >
+              {chip.id !== "all" ? <span className={`library-history-filter-dot is-tone-${chip.id}`} /> : null}
+              <span>{t(chip.key)}</span>
+              {typeof count === "number" ? <span className="library-history-filter-count">{count}</span> : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {items.length ? (
+        <div className="library-history-container">
+          {items.map((event) => {
+            const timeInfo = formatEventTime(event.createdAt);
+            const presented = presentRestartEvent(event, lang);
+            const episodeId = presented.context.candidateEpisodeId;
+            const isOpening = Boolean(episodeId && openingProductId === episodeId);
+            return (
+              <div key={event.id} className={`library-history-item is-tone-${presented.tone}`}>
+                <div className="library-history-left">
+                  <div className={`library-history-icon-box is-tone-${presented.tone}`} title={presented.technicalHint}>
+                    {renderPresentedEventIcon(presented.icon)}
+                  </div>
+                  {presented.context.imageUrl ? (
+                    episodeId ? (
+                      <button
+                        type="button"
+                        className="library-history-thumb-btn"
+                        disabled={Boolean(openingProductId)}
+                        onClick={() => onOpenProduct(episodeId)}
+                        title={t("library.historyOpenProduct")}
+                      >
+                        <img src={presented.context.imageUrl} alt="" className="library-history-thumb" loading="lazy" />
+                      </button>
+                    ) : (
+                      <img src={presented.context.imageUrl} alt="" className="library-history-thumb" loading="lazy" />
+                    )
+                  ) : null}
+                  <div className="library-history-details">
+                    <div className="library-history-headline">
+                      <span className="library-history-title">{presented.title}</span>
+                      <span className={`library-history-type-pill is-tone-${presented.tone}`} title={presented.technicalHint}>
+                        {presented.badge}
+                      </span>
+                    </div>
+                    {presented.subtitle ? (
+                      <div className="library-history-subtitle">{presented.subtitle}</div>
+                    ) : null}
+                    <div className="library-history-meta" title={presented.technicalHint}>
+                      {presented.context.productTitle ? (
+                        episodeId ? (
+                          <button
+                            type="button"
+                            className="library-history-ctx-product-btn"
+                            disabled={Boolean(openingProductId)}
+                            onClick={() => onOpenProduct(episodeId)}
+                            title={presented.context.productTitleFull ?? t("library.historyOpenProduct")}
+                          >
+                            {presented.context.productTitle}
+                          </button>
+                        ) : (
+                          <span className="library-history-ctx-product" title={presented.context.productTitleFull ?? undefined}>
+                            {presented.context.productTitle}
+                          </span>
+                        )
+                      ) : null}
+                      {presented.context.eanLabel ? (
+                        <span className="library-history-ctx-chip is-mono">{presented.context.eanLabel}</span>
+                      ) : null}
+                      {presented.context.skuLabel ? (
+                        <span className="library-history-ctx-chip is-mono">{presented.context.skuLabel}</span>
+                      ) : null}
+                      {presented.context.factoryLabel ? (
+                        <span className="library-history-ctx-chip">{presented.context.factoryLabel}</span>
+                      ) : null}
+                      {presented.context.batchLabel && presented.context.batchLabel !== presented.context.factoryLabel ? (
+                        <span className="library-history-ctx-chip is-batch">{presented.context.batchLabel}</span>
+                      ) : null}
+                      {presented.context.actorLabel ? (
+                        <span className="library-history-ctx-actor">{presented.context.actorLabel}</span>
+                      ) : null}
+                    </div>
+                  </div>
                 </div>
-                <div className="library-history-meta">
-                  {formatEventMeta(event, t)}
+                <div className="library-history-right-col">
+                  <div className="library-history-time-badge" title={timeInfo.full}>
+                    <Clock size={13} className="library-history-clock-icon" />
+                    <span className="library-history-date">{timeInfo.date}</span>
+                    <span className="library-history-dot">·</span>
+                    <span className="library-history-clock">{timeInfo.time}</span>
+                    <span className="library-history-tz">{timeInfo.tzBadge}</span>
+                  </div>
+                  {(episodeId || presented.context.primaryEan) ? (
+                    <div className="library-history-actions-row">
+                      {episodeId ? (
+                        <button
+                          type="button"
+                          className="library-history-action-btn is-primary"
+                          disabled={Boolean(openingProductId)}
+                          onClick={() => onOpenProduct(episodeId)}
+                        >
+                          {isOpening ? <Loader2 size={12} className="spin" /> : <ExternalLink size={12} />}
+                          <span>{isOpening ? t("library.historyOpeningProduct") : t("library.historyOpenProduct")}</span>
+                        </button>
+                      ) : null}
+                      {presented.context.primaryEan ? (
+                        <button
+                          type="button"
+                          className="library-history-action-btn"
+                          onClick={() => onShowLinkByEan(presented.context.primaryEan!)}
+                        >
+                          <Link2 size={12} />
+                          <span>{t("library.historyShowLink")}</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </div>
-            </div>
-            <div className="library-history-time-col">
-              <div className="library-history-time-badge" title={timeInfo.full}>
-                <Clock size={13} className="library-history-clock-icon" />
-                <span className="library-history-date">{timeInfo.date}</span>
-                <span className="library-history-dot">·</span>
-                <span className="library-history-clock">{timeInfo.time}</span>
-                <span className="library-history-tz">{timeInfo.tzBadge}</span>
-              </div>
-            </div>
-          </div>
-        );
-      })}
+            );
+          })}
+        </div>
+      ) : (
+        <ApiState kind="empty" title={t("library.emptyHistory")} description={t("library.emptyHistoryDesc")} />
+      )}
     </div>
-  ) : (
-    <ApiState kind="empty" title={t("library.emptyHistory")} description={t("library.emptyHistoryDesc")} />
   );
 }
 
 export function ProductionLibraryView() {
   const { account, ready } = useRestartAccount();
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
   const [tab, setTab] = useState<LibraryTab>("links");
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState<LibraryFilters>(defaultLibraryFilters);
+  const [historyView, setHistoryView] = useState<RestartEventView>("important");
+  const [eventTone, setEventTone] = useState<RestartEventTone | "all">("all");
   const [page, setPage] = useState(1);
   const [links, setLinks] = useState<RestartLibraryLink[]>([]);
   const [pool, setPool] = useState<RestartEanEntry[]>([]);
   const [events, setEvents] = useState<RestartEvent[]>([]);
+  const [eventSummary, setEventSummary] = useState<RestartEventSummary | null>(null);
+  const [drawerProduct, setDrawerProduct] = useState<CatalogProductItem | null>(null);
+  const [openingProductId, setOpeningProductId] = useState<string | null>(null);
   const [linkPage, setLinkPage] = useState<RestartPageInfo | null>(null);
   const [poolPage, setPoolPage] = useState<RestartPageInfo | null>(null);
   const [eventPage, setEventPage] = useState<RestartPageInfo | null>(null);
@@ -254,7 +398,7 @@ export function ProductionLibraryView() {
   async function handleImportEans() {
     const rawLines = importText.split(/[\r\n,;\s]+/).map((s) => s.trim()).filter(Boolean);
     if (!rawLines.length) {
-      setImportError("Введите хотя бы один EAN-13.");
+      setImportError(tr("Введите хотя бы один EAN-13.", "Enter at least one EAN-13."));
       return;
     }
     setIsImporting(true);
@@ -265,7 +409,7 @@ export function ProductionLibraryView() {
       setIsImportOpen(false);
       setReload((v) => v + 1);
     } catch (err: unknown) {
-      setImportError(err instanceof Error ? err.message : "Не удалось импортировать EAN в пул.");
+      setImportError(err instanceof Error ? err.message : tr("Не удалось импортировать EAN в пул.", "Failed to import EANs into pool."));
     } finally {
       setIsImporting(false);
     }
@@ -278,7 +422,7 @@ export function ProductionLibraryView() {
       const [linkResult, poolResult, eventResult] = await Promise.all([
         api.listLibraryLinks(account, { page, pageSize: 50, query, signal, factoryId: filters.factory === "all" ? undefined : filters.factory, publicationState: filters.status === "all" ? undefined : filters.status, operationStatus: filters.operation === "all" ? undefined : filters.operation, createdDays: filters.period === "all" ? undefined : Number(filters.period) }),
         api.listEanPool(account, { page, pageSize: 50, query, signal }),
-        api.listEvents(account, { page, pageSize: 50, query, signal }),
+        api.listEvents(account, { page, pageSize: 50, query, tone: eventTone === "all" ? undefined : eventTone, view: historyView, signal }),
       ]);
       setLinks(linkResult.items);
       setLinkPage(linkResult.page);
@@ -287,6 +431,7 @@ export function ProductionLibraryView() {
       setPoolPage(poolResult.page);
       setEvents(eventResult.items);
       setEventPage(eventResult.page);
+      setEventSummary(eventResult.summary ?? null);
       void api.getSettings(account, signal).then((settings) => {
         if (!signal.aborted) setAvailabilityWriteEnabled(settings.publication.availabilityWriteEnabled);
       }).catch(() => {
@@ -297,11 +442,12 @@ export function ProductionLibraryView() {
       setLinks([]);
       setPool([]);
       setEvents([]);
-      setError(cause instanceof RestartApiError ? `${cause.code}: ${cause.message}` : cause instanceof Error ? cause.message : "Не удалось загрузить OttoRestart Library.");
+      setEventSummary(null);
+      setError(cause instanceof RestartApiError ? `${cause.code}: ${cause.message}` : cause instanceof Error ? cause.message : tr("Не удалось загрузить OttoRestart Library.", "Failed to load OttoRestart Library."));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [account, page, query, filters]);
+  }, [account, page, query, filters, eventTone, historyView, tr]);
 
   async function handleRetryAvailability(operationId: string, action: RestartAvailabilityAction) {
     const key = `${operationId}:${action}`;
@@ -391,8 +537,34 @@ export function ProductionLibraryView() {
   function showOperationHistory(operationId: string) {
     setSearch(operationId);
     setQuery(operationId);
+    setHistoryView("all");
+    setEventTone("all");
     setPage(1);
     setTab("history");
+  }
+
+  function showLinkByEan(ean: string) {
+    setSearch(ean);
+    setQuery(ean);
+    setPage(1);
+    setTab("links");
+  }
+
+  async function openProductFromHistory(candidateEpisodeId: string) {
+    if (!candidateEpisodeId || openingProductId) return;
+    setOpeningProductId(candidateEpisodeId);
+    setActionFeedback(null);
+    try {
+      const product = await api.getProduct(candidateEpisodeId, account);
+      setDrawerProduct(toCatalogProductItem(product));
+    } catch (cause) {
+      setActionFeedback({
+        kind: "error",
+        message: cause instanceof Error ? cause.message : t("library.errorUnavailable"),
+      });
+    } finally {
+      setOpeningProductId(null);
+    }
   }
 
   useEffect(() => {
@@ -441,7 +613,25 @@ export function ProductionLibraryView() {
           {actionFeedback && !resolutionTarget ? <div className={`library-action-feedback ${actionFeedback.kind}`} role="status">{actionFeedback.message}</div> : null}
           {tab === "links" ? <LibraryLinksTable key={`${account}:${reload}`} items={visibleLinks} account={account} availabilityWriteEnabled={availabilityWriteEnabled} workingAction={workingAction} onRetryAvailability={(operationId, action) => void handleRetryAvailability(operationId, action)} onVerifyAvailability={(operationId, action) => void handleVerifyAvailability(operationId, action)} onResolveAvailability={(operationId, action) => { setActionFeedback(null); setResolutionTarget({ operationId, action }); setResolution("APPLIED"); setEvidenceReference(""); setResolutionReason(""); }} onRecheckOnline={(operationId) => void handleRecheckOnline(operationId)} onShowOperationHistory={showOperationHistory} emptyTitle={query || hasActiveFilters ? t("library.noFilteredResults") : t("library.emptyLinks")} emptyDescription={query || hasActiveFilters ? t("library.noFilteredResultsDesc") : t("library.emptyLinksDesc")} onClearFilters={() => { setFilters(defaultLibraryFilters); setSearch(""); setQuery(""); setPage(1); }} /> : null}
           {tab === "pool" ? <PoolPage items={pool} /> : null}
-          {tab === "history" ? <HistoryPage items={events} /> : null}
+          {tab === "history" ? (
+            <HistoryPage
+              items={events}
+              summary={eventSummary}
+              viewMode={historyView}
+              onSelectView={(nextView) => {
+                setPage(1);
+                setHistoryView(nextView);
+              }}
+              toneFilter={eventTone}
+              onSelectTone={(nextTone) => {
+                setPage(1);
+                setEventTone(nextTone);
+              }}
+              openingProductId={openingProductId}
+              onOpenProduct={(id) => void openProductFromHistory(id)}
+              onShowLinkByEan={showLinkByEan}
+            />
+          ) : null}
           {currentPage && currentPage.totalPages > 1 ? <div className="pagination-bar"><span>{t("common.page")} {currentPage.page} {t("common.of")} {currentPage.totalPages} · {currentPage.totalItems} {t("common.records")}</span><div>
             <button type="button" aria-label={t("common.prevPage")} disabled={page <= 1 || loading} onClick={() => setPage((value) => Math.max(1, value - 1))}><ArrowLeft size={14} /></button>
             <button type="button" aria-label={t("common.nextPage")} disabled={page >= currentPage.totalPages || loading} onClick={() => setPage((value) => value + 1)}><ArrowRight size={14} /></button>
@@ -517,6 +707,14 @@ export function ProductionLibraryView() {
             </div>
           </form>
         </div>
+      ) : null}
+      {drawerProduct ? (
+        <ProductDrawer
+          product={drawerProduct}
+          onClose={() => setDrawerProduct(null)}
+          demoMode={false}
+          onProductSaved={() => setReload((value) => value + 1)}
+        />
       ) : null}
     </section>
   );

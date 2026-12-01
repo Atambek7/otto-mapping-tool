@@ -2,7 +2,7 @@
 import json
 from datetime import datetime, timezone
 from sqlalchemy import text
-from jobs.service import enqueue_job
+from jobs.service import enqueue_job, enqueue_jobs_batch
 
 PREPARATION_JOB_TYPE = 'drip.prepare_item'
 PREPARATION_BATCH_JOB_TYPE = 'drip.prepare_batch'
@@ -59,21 +59,59 @@ def retry_preparation(conn, *, batch, actor, now=None):
     if batch['status'] not in {'SCHEDULED','ACTIVE','PAUSED','COMPLETED'}:
         raise DripError('BATCH_NOT_RETRYABLE','This plan cannot retry erroneous products.')
     now=now or datetime.now(timezone.utc)
-    rows=conn.execute(text("SELECT i.* FROM restart_items i JOIN restart_operations o ON o.id=i.operation_id AND o.account=i.account "
+    rows=conn.execute(text("SELECT i.id, i.status FROM restart_items i JOIN restart_operations o ON o.id=i.operation_id AND o.account=i.account "
         "AND o.data_scope=i.data_scope WHERE i.batch_id=:id AND i.account=:account AND i.data_scope='PRODUCTION' "
         "AND i.status IN ('NEEDS_REVIEW','FAILED') AND o.submission_state='NEVER_SUBMITTED' ORDER BY i.row_number FOR UPDATE OF i,o"),
         {'id':batch['id'],'account':batch['account']}).mappings().all()
     deferred_until_resume=batch['status']=='PAUSED'
-    for row in rows:
+    item_ids=[int(row['id']) for row in rows]
+    failed_ids=[int(row['id']) for row in rows if row['status']=='FAILED']
+    updated_items=[]
+    if failed_ids:
         # The trigger allows only never-submitted erroneous snapshots to be rebuilt.
-        if row['status']=='FAILED':
-            conn.execute(text("UPDATE restart_items SET status='NEEDS_REVIEW' WHERE id=:id AND account=:account"),{'id':row['id'],'account':batch['account']})
-        item=conn.execute(text("UPDATE restart_items SET status='PREPARING',preparation_generation=preparation_generation+1,"
-            "scheduled_at=:now,version=version+1,last_error_code=NULL,preparation_errors_json='[]'::jsonb WHERE id=:id AND account=:account RETURNING *"),
-            {'id':row['id'],'account':batch['account'],'now':now}).mappings().one()
-        if not deferred_until_resume:
-            enqueue_preparation(conn,item=item,account=batch['account'],now=now)
-    if rows and not deferred_until_resume:
+        conn.execute(
+            text("UPDATE restart_items SET status='NEEDS_REVIEW' WHERE id = ANY(:ids) AND account=:account"),
+            {'ids':failed_ids,'account':batch['account']},
+        )
+    if item_ids:
+        updated_items=conn.execute(
+            text(
+                "UPDATE restart_items SET status='PREPARING',preparation_generation=preparation_generation+1,"
+                "scheduled_at=GREATEST(scheduled_at, :now),version=version+1,last_error_code=NULL,"
+                "preparation_errors_json='[]'::jsonb "
+                "WHERE id = ANY(:ids) AND account=:account RETURNING id, preparation_generation"
+            ),
+            {'ids':item_ids,'account':batch['account'],'now':now},
+        ).mappings().all()
+    if updated_items and not deferred_until_resume:
+        if len(updated_items) <= 100:
+            enqueue_jobs_batch(
+                conn,
+                account=batch['account'],
+                job_type=PREPARATION_JOB_TYPE,
+                entries=[
+                    {
+                        'idempotency_key': f"drip-prepare-{item['id']}-{item['preparation_generation']}",
+                        'payload': {'itemId': int(item['id']), 'generation': int(item['preparation_generation'])},
+                        'available_at': now,
+                    }
+                    for item in updated_items
+                ],
+                max_attempts=10,
+                now=now,
+            )
+        else:
+            from uuid import uuid4
+            generation = int(batch['schedule_generation'])
+            enqueue_job(
+                conn,
+                account=batch['account'],
+                job_type=PREPARATION_BATCH_JOB_TYPE,
+                idempotency_key=f"drip-prepare-batch-retry-{batch['id']}-{generation}-{uuid4().hex[:12]}",
+                payload={'batchId': str(batch['id']), 'scheduleGeneration': generation, 'afterItemId': 0},
+                max_attempts=10,
+                available_at=now,
+            )
         conn.execute(text("UPDATE restart_batches SET status='ACTIVE',version=version+1,updated_at=:now WHERE id=:id AND account=:account"),
             {'id':batch['id'],'account':batch['account'],'now':now})
     _event(conn,account=batch['account'],actor=actor,event_type='DRIP_ERRORS_RETRIED',entity_type='RESTART_BATCH',entity_id=str(batch['id']),

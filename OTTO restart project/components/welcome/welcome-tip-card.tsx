@@ -2,9 +2,11 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { ArrowRight, Check, Lightbulb, X, RotateCcw } from "lucide-react";
+import { ArrowRight, Check, Lightbulb, X } from "lucide-react";
+import { useLocaleText } from "@/features/i18n";
 
 export function WelcomeTipCard() {
+  const { tr } = useLocaleText();
   const [dismissed, setDismissed] = useState(false);
 
   if (dismissed) {
@@ -14,10 +16,10 @@ export function WelcomeTipCard() {
           type="button"
           className="tip-collapsed-pill"
           onClick={() => setDismissed(false)}
-          title="Показать блок советов"
+          title={tr("Показать блок советов", "Show tip card")}
         >
           <Lightbulb size={14} />
-          <span>Показать совет</span>
+          <span>{tr("Показать совет", "Show tip")}</span>
         </button>
       </div>
     );
@@ -31,7 +33,7 @@ export function WelcomeTipCard() {
             <Lightbulb size={17} strokeWidth={2.4} />
           </div>
           <h4 id="tip-title" className="tip-header-title">
-            Совет
+            {tr("Совет", "Tip")}
           </h4>
         </div>
 
@@ -39,16 +41,18 @@ export function WelcomeTipCard() {
           type="button"
           className="tip-close-btn"
           onClick={() => setDismissed(true)}
-          title="Скрыть совет"
-          aria-label="Скрыть совет"
+          title={tr("Скрыть совет", "Hide tip")}
+          aria-label={tr("Скрыть совет", "Hide tip")}
         >
           <X size={15} />
         </button>
       </div>
 
       <p className="tip-main-text">
-        Начните с раздела «Товары Afterbuy» или «Товары напрямую из OTTO», чтобы
-        отфильтровать карточки 3/12 месяцев и настроить Drip Feed.
+        {tr(
+          "Начните с раздела «Товары Afterbuy» или «Товары напрямую из OTTO», чтобы отфильтровать карточки 3/12 месяцев и настроить Drip Feed.",
+          "Start in \"Afterbuy Products\" or \"Direct OTTO Products\" to filter 3/12M items and configure Drip Feed.",
+        )}
       </p>
 
       <div className="tip-checklist">
@@ -56,26 +60,26 @@ export function WelcomeTipCard() {
           <div className="tip-check-icon">
             <Check size={11} strokeWidth={3} />
           </div>
-          <span>Ознакомьтесь с основными разделами.</span>
+          <span>{tr("Ознакомьтесь с основными разделами.", "Explore the core sections.")}</span>
         </div>
 
         <div className="tip-check-item">
           <div className="tip-check-icon">
             <Check size={11} strokeWidth={3} />
           </div>
-          <span>Используйте OTTO Library для работы с данными.</span>
+          <span>{tr("Используйте OTTO Library для работы с данными.", "Use OTTO Library to manage identifier links and data.")}</span>
         </div>
 
         <div className="tip-check-item">
           <div className="tip-check-icon">
             <Check size={11} strokeWidth={3} />
           </div>
-          <span>Проверяйте товары перед публикацией.</span>
+          <span>{tr("Проверяйте товары перед публикацией.", "Review products before publishing.")}</span>
         </div>
       </div>
 
       <Link href="/afterbuy" className="tip-cta-btn">
-        <span>Перейти к каталогам Afterbuy</span>
+        <span>{tr("Перейти к каталогам Afterbuy", "Go to Afterbuy Catalogs")}</span>
         <ArrowRight size={14} />
       </Link>
     </aside>

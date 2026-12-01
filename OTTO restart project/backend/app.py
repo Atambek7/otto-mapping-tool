@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,11 +22,12 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import Connection
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from migration_runner import check_schema_head
@@ -34,7 +37,6 @@ from integrations.openai_client import (
     OpenAIClientError,
     OpenAIResponsesClient,
     OpenAISettings,
-    configuration_status as openai_configuration_status,
 )
 from runtime_mode import RuntimeConfig
 from routers.jobs import router as jobs_router
@@ -46,6 +48,12 @@ from security import (
     SecuritySettings,
     authenticate_request,
     authorize_account,
+)
+from services.ai_model_settings import (
+    AccountAIPreference,
+    apply_ai_preference,
+    get_account_ai_preference,
+    resolve_account_ai_status,
 )
 from schemas.discovery import (
     ImportPreviewRequest,
@@ -67,7 +75,7 @@ from schemas.drip import (
     DripTriggerNowResponse,
 )
 from schemas.library import AftercoolLibraryLookupResponse, LibraryLinkListResponse
-from services.factory_service import FactoryError, FactoryService, recalculate_factory
+from services.factory_service import FactoryError, FactoryService, recalculate_factory, set_factories_hidden
 from services.ean_pool_service import EanPoolError, import_pool_entries, reserve_operation_ean
 from services.gtin_service import (
     GtinEvidenceError,
@@ -109,6 +117,7 @@ from services.ai_service import (
 # contract now also carries an explicit BASELINE/INCREMENTAL run mode.
 ImportPasteRequest = ImportPreviewRequest
 from services.legacy_scope_service import legacy_conflict_report, legacy_rows, legacy_summary
+from services.event_history_service import VALID_EVENT_TONES, list_production_events
 from services.library_service import LibraryQueryError, list_links as list_production_library_links, lookup_aftercool as lookup_production_library_for_aftercool
 from services.operation_service import (
     OperationError,
@@ -146,7 +155,16 @@ from services.otto_price_evidence import (
     normalize_otto_product_variation,
     resolve_otto_standard_price,
 )
-from services.product_catalog_service import ProductCatalogError, get_product, list_products
+from services.product_catalog_service import (
+    ProductCatalogError,
+    get_product,
+    get_product_catalog_metrics,
+    invalidate_product_catalog_metrics_cache,
+    list_products,
+    mark_candidates_action,
+    mark_candidates_seen,
+)
+from services.realtime_hub import REALTIME_HUB
 from services.product_edit_service import get_product_edit, save_product_edit
 from services.queue_projection_service import list_queue_jobs
 from services.drip_service import (
@@ -178,8 +196,9 @@ MAX_EANS_PER_REQUEST = 10_000
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10,
+    pool_size=max(5, min(int(os.environ.get("OTTORESTART_DB_POOL_SIZE", "10")), 30)),
+    max_overflow=max(5, min(int(os.environ.get("OTTORESTART_DB_MAX_OVERFLOW", "20")), 50)),
+    pool_timeout=30,
 )
 
 
@@ -199,11 +218,30 @@ def connect():
         yield connection
 
 
+def _warm_catalog_metrics_cache() -> None:
+    """Best-effort startup warm-up for large OTTO_DIRECT catalog metrics caches."""
+    for acc in ("JV", "XL"):
+        try:
+            with connect() as conn:
+                get_product_catalog_metrics(conn, account=acc, source="OTTO_DIRECT")
+        except Exception:
+            logging.getLogger("ottorestart.api").debug("Metrics warm-up skipped for %s", acc)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # Startup is deliberately read-only: schema changes run only through
     # ``python migrate.py upgrade``.
     check_schema_head(engine)
+    REALTIME_HUB.bind_loop(asyncio.get_running_loop())
+    if RUNTIME_CONFIG.mode.value == "PRODUCTION":
+        import threading
+
+        threading.Thread(
+            target=_warm_catalog_metrics_cache,
+            name="ottorestart-metrics-warmup",
+            daemon=True,
+        ).start()
     yield
 
 
@@ -419,6 +457,12 @@ class RestartAvailabilityRetryInput(BaseModel):
     account: ACCOUNT
 
 
+class FactoryVisibilityInput(BaseModel):
+    account: ACCOUNT
+    factoryIds: list[str] = Field(min_length=1, max_length=500)
+    hidden: bool
+
+
 class RestartAvailabilityResolutionInput(BaseModel):
     account: ACCOUNT
     resolution: Literal["APPLIED", "NOT_APPLIED"]
@@ -431,6 +475,7 @@ class RestartPortalMediaAssetInput(BaseModel):
     assetId: str | None = Field(default=None, max_length=128)
     filename: str | None = Field(default=None, max_length=260)
     url: str | None = Field(default=None, max_length=500)
+    imageDataUrl: str | None = Field(default=None, max_length=12_000_000)
 
 
 class RestartPortalMediaItemInput(BaseModel):
@@ -453,6 +498,9 @@ class RestartPortalMediaImportInput(BaseModel):
 class RestartTitleSuggestionInput(BaseModel):
     account: ACCOUNT
     sourceTitle: str = Field(min_length=1, max_length=1000)
+    candidateEpisodeId: str | None = Field(default=None, max_length=64)
+    category: str | None = Field(default=None, max_length=200)
+    productDescription: str | None = Field(default=None, max_length=4000)
 
 
 class RestartCategorySuggestionInput(BaseModel):
@@ -489,6 +537,7 @@ class ProductEditInput(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     category: str = Field(max_length=200)
     attributes: dict[str, str] = Field(max_length=1000)
+    priceCents: int | None = Field(default=None, gt=0)
 
 
 def normalize_ean(raw: str) -> str:
@@ -782,9 +831,16 @@ def get_csrf(response: Response):
 @app.get("/api/restart/ai/status")
 def get_restart_ai_status(account: ACCOUNT):
     """Expose only whether AI generation is configured; never expose credentials."""
+    with connect() as conn:
+        status = resolve_account_ai_status(
+            conn,
+            account=account,
+            environment=os.environ,
+            enabled=RUNTIME_CONFIG.openai_enabled,
+        )
     return {
         "account": account,
-        **openai_configuration_status(os.environ, enabled=RUNTIME_CONFIG.openai_enabled),
+        **status,
     }
 
 
@@ -798,23 +854,103 @@ def suggest_restart_title(
     _require_operation_write(request, payload.account, x_csrf_token)
     if not RUNTIME_CONFIG.openai_enabled:
         raise ApiProblem(409, "OPENAI_DISABLED", "AI suggestions are disabled in this OttoRestart runtime.")
+
+    category = str(payload.category or "").strip()
+    product_description = ""
+    bullet_points: tuple[str, ...] = ()
+    verified_facts = ()
+    product_id = ""
+    ai_preference: AccountAIPreference | None = None
+    if payload.candidateEpisodeId:
+        try:
+            episode_uuid = str(UUID(payload.candidateEpisodeId.strip()))
+        except (ValueError, TypeError):
+            raise ApiProblem(422, "INVALID_PRODUCT_ID", "Product ID must be a UUID.")
+        with connect() as conn:
+            ai_preference = get_account_ai_preference(conn, account=payload.account)
+            row = conn.execute(text(
+                "SELECT sp.category, sp.attributes_json, sp.aftercool_sku, sp.aftercool_ean, "
+                "ce.observed_sku, ce.confirmed_ean, "
+                "rpe.category AS edit_category, rpe.attributes_json AS edit_attributes_json "
+                "FROM candidate_episodes ce "
+                "JOIN source_products sp ON sp.id = ce.source_product_id AND sp.account = ce.account AND sp.data_scope = ce.data_scope "
+                "LEFT JOIN restart_product_edits rpe ON rpe.candidate_episode_id = ce.id AND rpe.account = ce.account AND rpe.data_scope = ce.data_scope "
+                "WHERE ce.id = :id AND ce.account = :account AND ce.data_scope = 'PRODUCTION'"
+            ), {"id": episode_uuid, "account": payload.account}).mappings().first()
+        if row:
+            product_id = str(
+                row["observed_sku"] or row["confirmed_ean"] or row["aftercool_ean"] or row["aftercool_sku"] or ""
+            ).strip()
+            if not category:
+                category = str(row["edit_category"] or row["category"] or "").strip()
+            raw_attrs = row["attributes_json"]
+            if isinstance(raw_attrs, str):
+                try:
+                    raw_attrs = json.loads(raw_attrs)
+                except ValueError:
+                    raw_attrs = {}
+            attrs_json = raw_attrs if isinstance(raw_attrs, dict) else {}
+            otto_product_data = attrs_json.get("ottoProductData") if isinstance(attrs_json.get("ottoProductData"), dict) else {}
+            otto_desc = otto_product_data.get("productDescription") if isinstance(otto_product_data.get("productDescription"), dict) else {}
+
+            if not otto_desc.get("bulletPoints") and not otto_desc.get("description") and RUNTIME_CONFIG.otto_read_enabled:
+                lookup_code = str(
+                    row["aftercool_ean"] or row["confirmed_ean"] or row["observed_sku"] or row["aftercool_sku"] or ""
+                ).strip()
+                if lookup_code:
+                    try:
+                        live_product = OttoMarketClient.from_environment(
+                            payload.account, runtime_config=RUNTIME_CONFIG
+                        ).get_product(lookup_code)
+                        if isinstance(live_product, dict) and isinstance(live_product.get("productDescription"), dict):
+                            otto_desc = live_product["productDescription"]
+                            if not category:
+                                category = str(otto_desc.get("category") or "").strip()
+                    except Exception as error:
+                        logging.warning(
+                            "OTTO lookup for title bulletPoints skipped (%s) account=%s sku=%s",
+                            type(error).__name__, payload.account, lookup_code,
+                        )
+
+            raw_edit_attrs = row["edit_attributes_json"]
+            if isinstance(raw_edit_attrs, str):
+                try:
+                    raw_edit_attrs = json.loads(raw_edit_attrs)
+                except ValueError:
+                    raw_edit_attrs = {}
+            edit_attrs = raw_edit_attrs if isinstance(raw_edit_attrs, dict) else None
+            from services.ai_service import build_otto_title_context_data
+            product_description, bullet_points, verified_facts = build_otto_title_context_data(
+                otto_desc, extra_attributes=edit_attrs
+            )
+    else:
+        with connect() as conn:
+            ai_preference = get_account_ai_preference(conn, account=payload.account)
+
     try:
-        settings = OpenAISettings.from_environment(os.environ)
+        settings = apply_ai_preference(OpenAISettings.from_environment(os.environ), ai_preference)
         provider = OpenAIResponsesClient(settings, enabled=True)
         suggestion = AISuggestionService(provider, enabled=True).suggest(
             SuggestionContext(
                 source_title=payload.sourceTitle,
-                verified_facts=(),
+                verified_facts=verified_facts,
                 taxonomy=(),
                 attribute_candidates=(),
+                product_description=product_description,
+                category=category,
+                bullet_points=bullet_points,
+                allow_natural_german_rewrite=True,
+                product_id=product_id,
             )
         )
     except OpenAIClientError as error:
+        logging.warning("AI title suggestion client error (%s) for account=%s", error.code, payload.account)
         status_code = 409 if error.code.endswith("NOT_CONFIGURED") else 503
-        raise ApiProblem(status_code, error.code, "AI title suggestion is unavailable.") from None
+        raise ApiProblem(status_code, error.code, f"AI title suggestion is unavailable ({error.code}).") from None
     except AISuggestionError as error:
+        logging.warning("AI title suggestion rejected (%s) for account=%s", error.code, payload.account)
         status_code = 422 if error.code.startswith("AI_SOURCE_TITLE") else 503
-        raise ApiProblem(status_code, error.code, "AI title suggestion could not be generated.") from None
+        raise ApiProblem(status_code, error.code, f"AI title suggestion could not be generated ({error.code}).") from None
     return {
         "account": payload.account,
         "sourceTitle": payload.sourceTitle,
@@ -842,6 +978,7 @@ def suggest_restart_category(
         from services.categories_repo import CATEGORIES
         with connect() as conn:
             product = get_product(conn, account=payload.account, candidate_episode_id=payload.candidateEpisodeId)
+            ai_preference = get_account_ai_preference(conn, account=payload.account)
     except ProductCatalogError as error:
         raise ApiProblem(404, error.code, str(error)) from None
     except Exception:
@@ -867,7 +1004,10 @@ def suggest_restart_category(
         "categoryId": {"type": "string"}, "reason": {"type": "string"}},
         "required": ["categoryId", "reason"], "additionalProperties": False}
     try:
-        provider = OpenAIResponsesClient(OpenAISettings.from_environment(os.environ), enabled=True)
+        provider = OpenAIResponsesClient(
+            apply_ai_preference(OpenAISettings.from_environment(os.environ), ai_preference),
+            enabled=True,
+        )
         raw = provider.create_structured_response(
             instructions=CATEGORY_SUGGESTION_INSTRUCTIONS,
             input_data={"sourceTitle": str(product.title or "")[:500],
@@ -902,6 +1042,7 @@ def suggest_restart_attributes(
         from services.categories_repo import get_category_schema_attributes
         with connect() as conn:
             product = get_product(conn, account=payload.account, candidate_episode_id=payload.candidateEpisodeId)
+            ai_preference = get_account_ai_preference(conn, account=payload.account)
     except ProductCatalogError as error:
         raise ApiProblem(404, error.code, str(error)) from None
     except Exception:
@@ -930,14 +1071,32 @@ def suggest_restart_attributes(
     # already-filled field regardless of what it returns.
     existing_values = {str(item["name"]): str(item["value"])
                        for item in safe_existing if str(item.get("name") or "").strip()}
+    # Preserve synchronized OTTO bulletPoints in slots Bullet Point 1..5 so AI
+    # only fills remaining empty slots (or all 5 when none exist after sync).
+    raw_source_data = product.source_data if isinstance(product.source_data, dict) else {}
+    raw_otto_product = raw_source_data.get("ottoProductData") if isinstance(raw_source_data.get("ottoProductData"), dict) else {}
+    raw_otto_desc = raw_otto_product.get("productDescription") if isinstance(raw_otto_product.get("productDescription"), dict) else {}
+    from services.ai_service import clean_product_description_text
+    cleaned_product_description = clean_product_description_text(str(raw_otto_desc.get("description") or ""), max_chars=1200)
+    raw_source_bullets = raw_otto_desc.get("bulletPoints")
+    if isinstance(raw_source_bullets, list):
+        synced_bullets = [
+            clean_product_description_text(item, max_chars=180)
+            for item in raw_source_bullets
+            if isinstance(item, str) and clean_product_description_text(item, max_chars=180)
+        ][:5]
+        for idx, btext in enumerate(synced_bullets, start=1):
+            slot = f"Bullet Point {idx}"
+            if not existing_values.get(slot, "").strip():
+                existing_values[slot] = btext
     existing_values.update(current_values)
     safe_current = [{"name": name, "value": value} for name, value in current_values.items()]
     try:
         from services.ai_attribute_context import attribute_context
-        settings = OpenAISettings.from_environment(os.environ)
+        settings = apply_ai_preference(OpenAISettings.from_environment(os.environ), ai_preference)
         context = attribute_context(definitions=definitions,existing_values=existing_values,
             source_title=str(product.title or ''),category=payload.category,image_url=image_url,
-            max_input_bytes=settings.max_input_bytes)
+            max_input_bytes=settings.max_input_bytes,product_description=cleaned_product_description)
         if not context['allowedAttributeNames']:
             return {"account":payload.account,"candidateEpisodeId":payload.candidateEpisodeId,
                     "attributes":[],"manualReviewRequired":True,"notice":"No empty category fields fit the suggestion request."}
@@ -1005,11 +1164,56 @@ def get_overview(account: ACCOUNT):
     }
 
 
+@app.get("/api/restart/products/metrics")
+def get_restart_product_metrics(
+    account: ACCOUNT,
+    source: Literal["AFTERCOOL", "AFTERBUY", "OTTO_DIRECT"] | None = None,
+    factoryId: str | None = Query(None, max_length=200),
+):
+    try:
+        with connect() as conn:
+            return get_product_catalog_metrics(
+                conn,
+                account=account,
+                source=source,
+                factory_id=factoryId,
+            )
+    except ProductCatalogError as error:
+        raise ApiProblem(422, error.code, str(error)) from None
+
+
+class MarkCandidatesSeenInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account: ACCOUNT
+    candidateIds: list[str] | None = Field(default=None, max_length=5000)
+    factoryId: str | None = Field(default=None, max_length=200)
+    source: Literal["AFTERCOOL", "AFTERBUY", "OTTO_DIRECT"] | None = None
+
+
+OPERATOR_ACTION = Literal[
+    "sync",
+    "defaults",
+    "ai-attributes",
+    "ai-title",
+    "assign-ean",
+    "ai-category",
+    "drip",
+    "portal-media",
+]
+
+
+class MarkCandidatesActionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account: ACCOUNT
+    action: OPERATOR_ACTION
+    candidateIds: list[str] = Field(min_length=1, max_length=5000)
+
+
 @app.get("/api/restart/products", response_model=ProductListResponseDTO)
 def list_restart_products(
     account: ACCOUNT,
     page: int = Query(1, ge=1),
-    pageSize: int = Query(50, ge=1, le=200),
+    pageSize: int = Query(50, ge=1, le=1000),
     period: PERIOD | None = None,
     status: str | None = Query(None, max_length=50),
     source: Literal["AFTERCOOL", "AFTERBUY", "OTTO_DIRECT"] | None = None,
@@ -1017,9 +1221,13 @@ def list_restart_products(
     query: str | None = Query(None, max_length=200),
     category: str | None = Query(None, max_length=200),
     titleOver70: bool = False,
+    newOnly: bool = False,
+    publication: Literal["all", "hide", "only"] | None = None,
+    pinNew: bool = True,
     sortBy: Literal["name", "ean", "price", "category", "status"] | None = None,
     sortDir: Literal["asc", "desc"] = "asc",
     includeMetrics: bool = True,
+    includeAttributes: bool = True,
 ):
     try:
         with connect() as conn:
@@ -1033,11 +1241,108 @@ def list_restart_products(
                 source=source,
                 factory_id=factoryId,
                 query=query,
-                category=category, title_over_70=titleOver70, sort_by=sortBy, sort_dir=sortDir,
+                category=category, title_over_70=titleOver70,
+                new_only=newOnly, publication=publication, pin_new=pinNew,
+                sort_by=sortBy, sort_dir=sortDir,
                 include_metrics=includeMetrics,
+                include_attributes=includeAttributes,
             )
     except ProductCatalogError as error:
         raise ApiProblem(422, error.code, str(error)) from None
+
+
+@app.post("/api/restart/products/mark-seen")
+def mark_restart_products_seen(
+    payload: MarkCandidatesSeenInput,
+    request: Request,
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    x_csrf_token: str | None = Header(None, alias="X-CSRF-Token"),
+):
+    def apply_seen(conn, actor):
+        try:
+            return mark_candidates_seen(
+                conn,
+                account=payload.account,
+                actor=actor,
+                candidate_ids=payload.candidateIds,
+                factory_id=payload.factoryId,
+                source=payload.source,
+            )
+        except ProductCatalogError as error:
+            raise OperationError(error.code, str(error)) from None
+
+    return _run_operation_action(
+        request=request,
+        account=payload.account,
+        csrf_token=x_csrf_token,
+        idempotency_key=idempotency_key,
+        action="mark-products-seen",
+        request_body=payload.model_dump(mode="json"),
+        execute=apply_seen,
+    )
+
+
+@app.post("/api/restart/products/mark-action")
+def mark_restart_products_action(
+    payload: MarkCandidatesActionInput,
+    request: Request,
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    x_csrf_token: str | None = Header(None, alias="X-CSRF-Token"),
+):
+    def apply_action(conn, actor):
+        try:
+            return mark_candidates_action(
+                conn,
+                account=payload.account,
+                actor=actor,
+                action=payload.action,
+                candidate_ids=payload.candidateIds,
+            )
+        except ProductCatalogError as error:
+            raise OperationError(error.code, str(error)) from None
+
+    result = _run_operation_action(
+        request=request,
+        account=payload.account,
+        csrf_token=x_csrf_token,
+        idempotency_key=idempotency_key,
+        action="mark-products-action",
+        request_body=payload.model_dump(mode="json"),
+        execute=apply_action,
+    )
+    updated_ids = result.get("updatedIds") if isinstance(result, dict) else None
+    if isinstance(updated_ids, list) and updated_ids:
+        REALTIME_HUB.publish(
+            payload.account,
+            "product_action_marked",
+            {
+                "account": payload.account,
+                "action": result.get("action", payload.action),
+                "candidateIds": updated_ids,
+                "at": result.get("at"),
+                "by": result.get("by"),
+            },
+        )
+    return result
+
+
+@app.get("/api/restart/events/stream")
+async def stream_restart_events(account: ACCOUNT, request: Request):
+    async def event_generator():
+        async for chunk in REALTIME_HUB.subscribe(account):
+            if await request.is_disconnected():
+                break
+            yield chunk
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/restart/products/{candidate_episode_id}", response_model=ProductReadDTO)
@@ -1078,6 +1383,8 @@ def put_restart_product_edit(
             conn, account=payload.account, candidate_id=candidate_episode_id,
             expected_version=payload.expectedVersion, title=payload.title, category=payload.category,
             attributes=payload.attributes, actor=actor,
+            price_cents=payload.priceCents,
+            update_price=("priceCents" in payload.model_fields_set),
         ),
     )
 
@@ -1513,7 +1820,8 @@ async def preview_import_file(
     del period
     content = await file.read(MAX_IMPORT_BYTES + 1)
     filename = PurePath(file.filename or "upload.txt").name[:255]
-    return _handle_import_request(
+    return await run_in_threadpool(
+        _handle_import_request,
         request,
         account=account,
         filename=filename,
@@ -1732,12 +2040,17 @@ async def preview_ean_pool_file(
 ):
     require_local_write(request, x_csrf_token)
     content = await file.read(MAX_IMPORT_BYTES + 1)
-    try:
-        rows = parse_import_file(PurePath(file.filename or "upload.txt").name[:255], content)
-    except ImportValidationError as error:
-        raise ApiProblem(error.status_code, error.code, error.message) from None
-    values = [str(row.get("ean") or row.get("raw_identifier") or "") for row in rows]
-    return {"account": account, **inspect_eans(values), "dryRun": True}
+    filename = PurePath(file.filename or "upload.txt").name[:255]
+
+    def _parse_and_inspect() -> dict[str, Any]:
+        try:
+            rows = parse_import_file(filename, content)
+        except ImportValidationError as error:
+            raise ApiProblem(error.status_code, error.code, error.message) from None
+        values = [str(row.get("ean") or row.get("raw_identifier") or "") for row in rows]
+        return {"account": account, **inspect_eans(values), "dryRun": True}
+
+    return await run_in_threadpool(_parse_and_inspect)
 
 
 @app.post("/api/restart/ean-pool/import", status_code=201)
@@ -2091,13 +2404,23 @@ def prepare_restart_operation(
                 status_code = 409 if aftercool.get("status") == "AMBIGUOUS" else 503
                 reason_code = str(aftercool.get("reason_code") or aftercool.get("status") or "LOOKUP_ERROR")
                 raise ApiProblem(status_code, reason_code, "Aftercool source identity was not confirmed.")
-        # Validate the same combined source-price policy used by sync, QC, and submission.
-        price_snapshot_from_sources(
-            payload.account,
-            otto_prices,
-            source_type=str(context["source_type"]),
-            aftercool_price_cents=aftercool.get("price_cents") if aftercool is not None else None,
-        )
+        # Validate the same combined source-price policy used by sync, QC, and submission,
+        # unless an explicit positive operator manual price is saved for this candidate.
+        with connect() as conn:
+            saved_manual_price = conn.execute(
+                text(
+                    "SELECT price_cents FROM restart_product_edits "
+                    "WHERE account=:account AND candidate_episode_id=:cid AND data_scope='PRODUCTION'"
+                ),
+                {"account": payload.account, "cid": str(context["candidate_episode_id"])},
+            ).scalar_one_or_none()
+        if not (type(saved_manual_price) is int and saved_manual_price > 0):
+            price_snapshot_from_sources(
+                payload.account,
+                otto_prices,
+                source_type=str(context["source_type"]),
+                aftercool_price_cents=aftercool.get("price_cents") if aftercool is not None else None,
+            )
         normalized_images = normalize_preparation_images(
             context=context,
             account=payload.account,
@@ -2255,6 +2578,16 @@ def run_restart_operation_qc(
         raise ApiProblem(409, error.code, str(error), error.details) from None
 
 
+class PortalMediaMissingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account: ACCOUNT
+    includeResolved: bool = False
+    sourceType: Literal["OTTO_DIRECT", "AFTERCOOL", "AFTERBUY"] | None = "OTTO_DIRECT"
+    limit: int = Field(default=200, ge=1, le=500)
+    candidateIds: list[str] = Field(default_factory=list, max_length=500)
+    eans: list[str] = Field(default_factory=list, max_length=500)
+
+
 @app.get("/api/restart/media/missing")
 def get_missing_portal_media_candidates(
     account: ACCOUNT,
@@ -2262,14 +2595,52 @@ def get_missing_portal_media_candidates(
     includeResolved: bool = False,
     sourceType: Literal["OTTO_DIRECT", "AFTERCOOL", "AFTERBUY"] | None = "OTTO_DIRECT",
     limit: int = Query(200, ge=1, le=500),
+    candidateIds: str | None = None,
+    eans: str | None = None,
 ):
     principal: Principal | None = getattr(request.state, "principal", None)
     if not principal or account not in principal.accounts:
         raise ApiProblem(403, "FORBIDDEN", "An authorized account-scoped operator is required.")
+    candidate_list = [v.strip() for v in (candidateIds or "").split(",") if v.strip()]
+    ean_list = [v.strip() for v in (eans or "").split(",") if v.strip()]
     try:
         with connect() as conn:
             return list_missing_portal_media(
-                conn, account=account, include_resolved=includeResolved, source_type=sourceType, limit=limit,
+                conn,
+                account=account,
+                include_resolved=includeResolved,
+                source_type=sourceType,
+                limit=limit,
+                candidate_ids=candidate_list or None,
+                eans=ean_list or None,
+            )
+    except PortalMediaError as error:
+        raise ApiProblem(error.status_code, error.code, str(error)) from None
+
+
+@app.post("/api/restart/media/missing")
+def post_missing_portal_media_candidates(
+    payload: PortalMediaMissingRequest,
+    request: Request,
+    x_csrf_token: str | None = Header(None, alias="X-CSRF-Token"),
+):
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if not principal or payload.account not in principal.accounts:
+        raise ApiProblem(403, "FORBIDDEN", "An authorized account-scoped operator is required.")
+    if RUNTIME_CONFIG.mode.value == "PRODUCTION" and not (principal.csrf_verified or x_csrf_token):
+        raise ApiProblem(403, "CSRF_REQUIRED", "A valid CSRF token is required.")
+    candidate_list = [v.strip() for v in payload.candidateIds if str(v or "").strip()]
+    ean_list = [v.strip() for v in payload.eans if str(v or "").strip()]
+    try:
+        with connect() as conn:
+            return list_missing_portal_media(
+                conn,
+                account=payload.account,
+                include_resolved=payload.includeResolved,
+                source_type=payload.sourceType,
+                limit=payload.limit,
+                candidate_ids=candidate_list or None,
+                eans=ean_list or None,
             )
     except PortalMediaError as error:
         raise ApiProblem(error.status_code, error.code, str(error)) from None
@@ -2301,6 +2672,8 @@ def save_restart_portal_media_assets(
                 items=items_to_save,
                 actor=actor,
                 overwrite=payload.overwrite,
+                public_base_url=RUNTIME_CONFIG.public_base_url,
+                storage_dir=RUNTIME_CONFIG.media_storage_dir,
             ),
         )
     except PortalMediaError as error:
@@ -2483,67 +2856,71 @@ async def upload_gtin_evidence(
     stored_key = "gtin-evidence-upload:" + hashlib.sha256(
         f"{account}\0{principal.subject}\0{idempotency_key}".encode("utf-8")
     ).hexdigest()
-    try:
-        with connect() as conn:
-            with conn.begin():
-                inserted = conn.execute(
-                    text(
-                        "INSERT INTO restart_idempotency_keys (key, request_hash, response_body, created_at, data_scope) "
-                        "VALUES (:key, :request_hash, '{}', CURRENT_TIMESTAMP, 'PRODUCTION') "
-                        "ON CONFLICT (key) DO NOTHING RETURNING key"
-                    ),
-                    {"key": stored_key, "request_hash": request_hash},
-                ).scalar_one_or_none()
-                if inserted is None:
-                    previous = conn.execute(
-                        text("SELECT request_hash, response_body FROM restart_idempotency_keys WHERE key = :key FOR UPDATE"),
-                        {"key": stored_key},
-                    ).mappings().first()
-                    if not previous or previous["request_hash"] != request_hash:
-                        raise ApiProblem(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was used for a different evidence upload.")
-                    return json.loads(previous["response_body"])
-                result = submit_gtin_evidence(
-                    conn,
-                    account=account,
-                    ean=ean,
-                    source_product_id=source_product_id,
-                    evidence_type=evidence_type,
-                    source_name=source_name,
-                    artifact_filename=artifact_name,
-                    artifact_media_type=artifact_type,
-                    artifact_bytes=content,
-                    claim_basis=claim_basis,
-                    validity_kind=validity_kind,
-                    expires_at=expires,
-                    actor=principal.subject,
-                )
-                add_event(
-                    conn,
-                    account,
-                    "GTIN_EVIDENCE_SUBMITTED",
-                    "GTIN_EVIDENCE",
-                    result["id"],
-                    "GTIN evidence uploaded for operator review",
-                    {
-                        "actor": principal.subject,
-                        "evidenceId": result["id"],
-                        "sourceProductId": result["sourceProductId"],
-                        "ean": ean,
-                        "evidenceType": result["evidenceType"],
-                        "artifactSha256": result["artifactSha256"],
-                    },
-                    data_scope="PRODUCTION",
-                )
-                response_body = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-                conn.execute(
-                    text("UPDATE restart_idempotency_keys SET response_body = :body WHERE key = :key"),
-                    {"body": response_body, "key": stored_key},
-                )
-                return result
-    except GtinEvidenceError as error:
-        raise ApiProblem(error.status_code, error.code, str(error), error.details) from None
-    except IntegrityError:
-        raise ApiProblem(409, "GTIN_EVIDENCE_DUPLICATE", "An evidence artifact with this product binding already exists.") from None
+
+    def _persist_evidence() -> dict[str, Any]:
+        try:
+            with connect() as conn:
+                with conn.begin():
+                    inserted = conn.execute(
+                        text(
+                            "INSERT INTO restart_idempotency_keys (key, request_hash, response_body, created_at, data_scope) "
+                            "VALUES (:key, :request_hash, '{}', CURRENT_TIMESTAMP, 'PRODUCTION') "
+                            "ON CONFLICT (key) DO NOTHING RETURNING key"
+                        ),
+                        {"key": stored_key, "request_hash": request_hash},
+                    ).scalar_one_or_none()
+                    if inserted is None:
+                        previous = conn.execute(
+                            text("SELECT request_hash, response_body FROM restart_idempotency_keys WHERE key = :key FOR UPDATE"),
+                            {"key": stored_key},
+                        ).mappings().first()
+                        if not previous or previous["request_hash"] != request_hash:
+                            raise ApiProblem(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was used for a different evidence upload.")
+                        return json.loads(previous["response_body"])
+                    result = submit_gtin_evidence(
+                        conn,
+                        account=account,
+                        ean=ean,
+                        source_product_id=source_product_id,
+                        evidence_type=evidence_type,
+                        source_name=source_name,
+                        artifact_filename=artifact_name,
+                        artifact_media_type=artifact_type,
+                        artifact_bytes=content,
+                        claim_basis=claim_basis,
+                        validity_kind=validity_kind,
+                        expires_at=expires,
+                        actor=principal.subject,
+                    )
+                    add_event(
+                        conn,
+                        account,
+                        "GTIN_EVIDENCE_SUBMITTED",
+                        "GTIN_EVIDENCE",
+                        result["id"],
+                        "GTIN evidence uploaded for operator review",
+                        {
+                            "actor": principal.subject,
+                            "evidenceId": result["id"],
+                            "sourceProductId": result["sourceProductId"],
+                            "ean": ean,
+                            "evidenceType": result["evidenceType"],
+                            "artifactSha256": result["artifactSha256"],
+                        },
+                        data_scope="PRODUCTION",
+                    )
+                    response_body = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                    conn.execute(
+                        text("UPDATE restart_idempotency_keys SET response_body = :body WHERE key = :key"),
+                        {"body": response_body, "key": stored_key},
+                    )
+                    return result
+        except GtinEvidenceError as error:
+            raise ApiProblem(error.status_code, error.code, str(error), error.details) from None
+        except IntegrityError:
+            raise ApiProblem(409, "GTIN_EVIDENCE_DUPLICATE", "An evidence artifact with this product binding already exists.") from None
+
+    return await run_in_threadpool(_persist_evidence)
 
 
 @app.get("/api/restart/gtin-evidence")
@@ -2643,47 +3020,19 @@ def list_events(
     page: int = Query(1, ge=1),
     pageSize: int = Query(50, ge=1, le=200),
     q: str | None = Query(None, max_length=200),
+    tone: Literal["all", "success", "error", "progress", "info", "settings"] | None = Query(None),
+    view: Literal["important", "all"] | None = Query(None),
 ):
-    conditions = ["account = :account", "data_scope = 'PRODUCTION'"]
-    params: dict[str, Any] = {"account": account}
-    if q and q.strip():
-        conditions.append("(summary ILIKE :query OR event_type ILIKE :query OR entity_id ILIKE :query OR metadata_json::text ILIKE :query)")
-        params["query"] = f"%{q.strip()}%"
-    where_clause = " AND ".join(conditions)
     with connect() as conn:
-        total = conn.execute(
-            text(f"SELECT COUNT(*) FROM restart_events WHERE {where_clause}"),
-            params,
-        ).scalar() or 0
-
-        rows = conn.execute(
-            text(
-                f"""
-                SELECT * FROM restart_events
-                WHERE {where_clause}
-                ORDER BY created_at DESC
-                LIMIT :limit OFFSET :offset
-                """
-            ),
-            {**params, "limit": pageSize, "offset": (page - 1) * pageSize},
-        ).mappings().all()
-
-    return {
-        "items": [
-            {
-                "id": str(row["id"]),
-                "account": row["account"],
-                "eventType": row["event_type"],
-                "entityType": row["entity_type"],
-                "entityId": row["entity_id"],
-                "summary": row["summary"],
-                "metadata": row["metadata_json"] if isinstance(row["metadata_json"], dict) else json.loads(row["metadata_json"]),
-                "createdAt": format_iso(row["created_at"]),
-            }
-            for row in rows
-        ],
-        "page": page_info(page, pageSize, total),
-    }
+        return list_production_events(
+            conn,
+            account=account,
+            page=page,
+            page_size=pageSize,
+            query=q,
+            tone=tone,
+            view=view,
+        )
 
 
 @app.get("/api/restart/legacy/summary")
@@ -3236,26 +3585,77 @@ def list_restart_factories(
     account: ACCOUNT,
     status: str | None = None,
     sort_by_new: bool = False,
+    visibility: Literal["active", "hidden", "all"] = Query("active"),
 ):
     with connect() as conn:
         all_factories = FactoryService.list_factories(conn, account, sort_by_new=sort_by_new)
+    active_factories = [factory for factory in all_factories if not factory.get("isHidden")]
+    hidden_factories = [factory for factory in all_factories if factory.get("isHidden")]
+    pool = (
+        hidden_factories
+        if visibility == "hidden"
+        else all_factories
+        if visibility == "all"
+        else active_factories
+    )
     if status and status.upper() != "ALL":
         normalized_status = status.upper()
-        factories = [factory for factory in all_factories if factory["status"] == normalized_status]
+        factories = [factory for factory in pool if factory["status"] == normalized_status]
     else:
-        factories = all_factories
+        factories = pool
     return {
         "items": factories,
         "count": len(factories),
-        "totalCount": len(all_factories),
-        "completeCount": sum(1 for f in all_factories if f["status"] == "COMPLETE"),
-        "notCompleteCount": sum(1 for f in all_factories if f["status"] == "NOT_COMPLETE"),
-        "unknownCount": sum(1 for f in all_factories if f["status"] == "UNKNOWN"),
-        "totalNewCandidates": sum(f["newCandidatesCount"] for f in all_factories),
-        "totalCandidates": sum(f["totalCandidates"] for f in all_factories),
-        "count3m": sum(f["period3mCount"] for f in all_factories),
-        "count12m": sum(f["period12mCount"] for f in all_factories),
+        "totalCount": len(active_factories),
+        "hiddenCount": len(hidden_factories),
+        "activeDripCount": sum(1 for f in active_factories if f.get("hasActiveDrip")),
+        "withPublishedCount": sum(1 for f in active_factories if f.get("publishedCount", 0) > 0),
+        "withNewCount": sum(1 for f in active_factories if f.get("newCandidatesCount", 0) > 0),
+        "completeCount": sum(1 for f in active_factories if f["status"] == "COMPLETE"),
+        "notCompleteCount": sum(1 for f in active_factories if f["status"] == "NOT_COMPLETE"),
+        "unknownCount": sum(1 for f in active_factories if f["status"] == "UNKNOWN"),
+        "totalNewCandidates": sum(f["newCandidatesCount"] for f in active_factories),
+        "totalCandidates": sum(f["totalCandidates"] for f in active_factories),
+        "count3m": sum(f["period3mCount"] for f in active_factories),
+        "count12m": sum(f["period12mCount"] for f in active_factories),
     }
+
+
+@app.get("/api/restart/factories/work-monitor")
+def get_restart_work_monitor(account: ACCOUNT):
+    """Account-scoped monitor of factories and OTTO Direct catalog with started work."""
+    with connect() as conn:
+        return FactoryService.get_work_monitor(conn, account)
+
+
+@app.post("/api/restart/factories/visibility")
+def update_factories_visibility(
+    payload: FactoryVisibilityInput,
+    request: Request,
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    x_csrf_token: str | None = Header(None, alias="X-CSRF-Token"),
+):
+    """Hide or restore factories in the operator workspace without deleting history."""
+    def apply_visibility(conn, _actor):
+        try:
+            return set_factories_hidden(
+                conn,
+                account=payload.account,
+                factory_ids=payload.factoryIds,
+                hidden=payload.hidden,
+            )
+        except FactoryError as error:
+            raise OperationError(error.code, str(error)) from None
+
+    return _run_operation_action(
+        request=request,
+        account=payload.account,
+        csrf_token=x_csrf_token,
+        idempotency_key=idempotency_key,
+        action="factory-visibility",
+        request_body=payload.model_dump(mode="json"),
+        execute=apply_visibility,
+    )
 
 
 @app.get("/api/restart/factories/{factory_id}/history")
@@ -3306,7 +3706,8 @@ async def upload_import_file(
         raise ApiProblem(400, "VALIDATION_ERROR", "An import file is required.")
     raw_bytes = await file.read(MAX_IMPORT_BYTES + 1)
     filename = PurePath(file.filename or "upload.txt").name[:255]
-    return _handle_import_request(
+    return await run_in_threadpool(
+        _handle_import_request,
         request,
         account=account,
         filename=filename,

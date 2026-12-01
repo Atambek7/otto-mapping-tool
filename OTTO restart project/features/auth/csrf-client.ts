@@ -10,7 +10,13 @@ export async function getCsrfToken(): Promise<string> {
   });
   const payload = await response.json().catch(() => null);
   if (!response.ok || !payload || typeof payload.token !== "string") {
-    throw new Error(payload?.message ?? "Не удалось получить CSRF-токен OttoRestart.");
+    const isEn = typeof window !== "undefined" && window.localStorage?.getItem("otto_restart_lang") === "en";
+    throw new Error(
+      payload?.message ??
+        (isEn
+          ? "Failed to fetch OttoRestart CSRF token."
+          : "Не удалось получить CSRF-токен OttoRestart."),
+    );
   }
   cachedToken = payload.token;
   return payload.token;

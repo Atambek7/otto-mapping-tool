@@ -323,6 +323,326 @@ class AISuggestionServiceTests(unittest.TestCase):
         self.assertIn("unbekannt", ATTRIBUTE_VISION_INSTRUCTIONS)
         self.assertIn("attributeSchema", ATTRIBUTE_VISION_INSTRUCTIONS)
 
+    def test_natural_german_rewrite_rephrases_source_title_for_any_length_and_retries_unchanged(self):
+        ctx = SuggestionContext(
+            source_title="Brauner Wohnzimmer Holz Couchtisch Edelstahlfüße Eleganter Sofatisch",
+            verified_facts=(),
+            taxonomy=(),
+            attribute_candidates=(),
+            category="Couchtisch",
+            allow_natural_german_rewrite=True,
+        )
+        # Allows natural German prepositions/inflections from sourceTitle on <=70 titles without bullet-point specs
+        service, provider = self.service(
+            valid_output(title="Eleganter Wohnzimmer-Couchtisch aus braunem Holz mit Edelstahlfüßen", attributes=[])
+        )
+        result = service.suggest(ctx)
+        self.assertEqual(result.title, "Eleganter Wohnzimmer-Couchtisch aus braunem Holz mit Edelstahlfüßen")
+        sent_input = provider.calls[0]["input_data"]
+        self.assertNotIn("productDescription", sent_input)
+        self.assertNotIn("bulletPoints", sent_input)
+        self.assertEqual(sent_input["category"], "Couchtisch")
+
+        # Retries once if first response repeats sourceTitle identically
+        responses = iter([
+            valid_output(title="Brauner Wohnzimmer Holz Couchtisch Edelstahlfüße Eleganter Sofatisch", attributes=[]),
+            valid_output(title="Eleganter Holz-Sofatisch mit Edelstahlfüßen in Braun", attributes=[]),
+        ])
+
+        class TwoStepProvider:
+            settings = OpenAISettings(api_key="never-print-this", model="test-model")
+            def __init__(self):
+                self.calls = []
+            def create_structured_response(self, **kwargs):
+                self.calls.append(kwargs)
+                return next(responses)
+
+        retry_provider = TwoStepProvider()
+        retried = AISuggestionService(retry_provider, enabled=True).suggest(ctx)
+        self.assertEqual(len(retry_provider.calls), 2)
+        self.assertEqual(retried.title, "Eleganter Holz-Sofatisch mit Edelstahlfüßen in Braun")
+
+        # Blocks unverified dimensions (like bullet-point dimensions 160x50) and environmental claims
+        bad_num_service, _ = self.service(valid_output(title="Sofatisch aus Holz Braun 160 x 50 cm", attributes=[]))
+        with self.assertRaises(AISuggestionError) as raised_num:
+            bad_num_service.suggest(ctx)
+        self.assertEqual(raised_num.exception.code, "AI_TITLE_UNVERIFIED_TERM")
+
+        bad_env_service, _ = self.service(valid_output(title="Nachhaltiger Sofatisch aus Holz Braun", attributes=[]))
+        with self.assertRaises(AISuggestionError) as raised_env:
+            bad_env_service.suggest(ctx)
+        self.assertEqual(raised_env.exception.code, "AI_TITLE_PROHIBITED_TERM")
+
+    def test_copywriter_prompt_enforces_70_char_limit_and_premium_rules(self):
+        from services.ai_service import (
+            _INSTRUCTIONS,
+            _REWRITE_RETRY_INSTRUCTIONS,
+            PROMPT_VERSION,
+            build_otto_title_context_data,
+            contains_duplicated_title_word,
+        )
+
+        self.assertEqual(PROMPT_VERSION, "ottorestart-content-suggestion-ottoflow-v10")
+        self.assertFalse(contains_duplicated_title_word("3+1 Braun – 3-Sitzer, 2-Sitzer & Sessel, Chesterfield", category="Polstergarnitur"))
+        self.assertTrue(contains_duplicated_title_word("Gartensofa GARTENSOFA Braun", category="Gartensofa"))
+        for instr in (_INSTRUCTIONS, _REWRITE_RETRY_INSTRUCTIONS):
+            self.assertIn("STRICT MAXIMUM 70 characters", instr)
+            self.assertNotIn("hard max: **115 characters**", instr)
+            self.assertIn("FIELD MAPPING (what to trust", instr)
+            self.assertIn("Primary source of truth — `sourceTitle`", instr)
+            self.assertIn("MULTI-PIECE SET RULE", instr)
+            self.assertIn("NO DIMENSIONS / MEASUREMENTS", instr)
+            self.assertIn("OTTO Category Prefix & Anti-Duplication Rule", instr)
+            self.assertIn("verifiedFacts", instr)
+            self.assertIn("sourceTitle", instr)
+            self.assertIn("NO invented model name", instr)
+            self.assertIn("HARD BLACKLIST (NEVER OUTPUT)", instr)
+            self.assertIn("LEGAL AND FACTUAL FIDELITY", instr)
+            self.assertNotIn("Output: Sideboard-Set MONACO", instr)
+            self.assertNotIn("Output: Ecksofa SORRENTO", instr)
+            self.assertNotIn("Output: Sideboard-Set KELVAA", instr)
+
+        desc_text, bullets, facts = build_otto_title_context_data(
+            {
+                "description": "<p>Eleganter <b>Couchtisch</b></p>",
+                "bulletPoints": ["Material: Holz/Edelstahl", "Maße: 160 x 50 x 37 cm"],
+                "attributes": [
+                    {"name": "Farbe", "values": ["Braun"]},
+                    {"name": "Optik", "values": ["Textiloptik"]},
+                    {"name": "Ausführung", "values": ["Keine Ausführung"]},
+                    {"name": "Irrelevant", "values": ["Ignore"]},
+                ],
+            },
+            extra_attributes={
+                "Farbe": "Cognac",
+                "Anzahl Zierkissen": "2",
+                "Bullet Point 4": "Mit 2 Zierkissen",
+            },
+        )
+        self.assertEqual(desc_text, "<p>Eleganter <b>Couchtisch</b></p>")
+        self.assertEqual(bullets, ("Material: Holz/Edelstahl", "Maße: 160 x 50 x 37 cm", "Mit 2 Zierkissen"))
+        self.assertEqual(
+            [(f.field, f.value, f.preserve_in_title) for f in facts],
+            [("Farbe", "Cognac", False), ("Optik", "Textiloptik", False), ("Anzahl Zierkissen", "2", False)],
+        )
+
+        bullet_ctx = SuggestionContext(
+            source_title="Brauner Wohnzimmer Holz Couchtisch Edelstahlfüße Eleganter Sofatisch",
+            verified_facts=facts,
+            taxonomy=(),
+            attribute_candidates=(),
+            product_description=desc_text,
+            category="Couchtisch",
+            bullet_points=bullets,
+            allow_natural_german_rewrite=True,
+            product_id="4067282152571",
+        )
+        bullet_service, bullet_provider = self.service(
+            valid_output(title="Couchtisch 160 cm Cognac – Holz & Edelstahl", attributes=[])
+        )
+        bullet_res = bullet_service.suggest(bullet_ctx)
+        self.assertEqual(bullet_res.title, "Couchtisch 160 cm Cognac – Holz & Edelstahl")
+        sent_bullet_input = bullet_provider.calls[0]["input_data"]
+        self.assertEqual(
+            sent_bullet_input["bulletPoints"],
+            ["Material: Holz/Edelstahl", "Maße: 160 x 50 x 37 cm", "Mit 2 Zierkissen"],
+        )
+        self.assertEqual(sent_bullet_input["productDescription"], "Eleganter Couchtisch")
+        self.assertEqual(sent_bullet_input["productId"], "4067282152571")
+
+    def test_reasoning_model_gpt6_luna_sends_reasoning_effort_and_raises_budget(self):
+        captured = {}
+
+        def transport(host, path, headers, body, timeout):
+            captured.update(host=host, path=path, body=json.loads(body), timeout=timeout)
+            return HTTPResponse(200, response_document('{"title":"Sideboard VERONA","attributes":[]}'))
+
+        env = {
+            "OTTORESTART_OPENAI_API_KEY": "server-secret",
+            "OTTORESTART_OPENAI_MODEL": "gpt-6-luna",
+            "OTTORESTART_OPENAI_REASONING_EFFORT": "medium",
+            "OTTORESTART_OPENAI_TIMEOUT_SECONDS": "30",
+            "OTTORESTART_OPENAI_MAX_OUTPUT_TOKENS": "1200",
+        }
+        settings = OpenAISettings.from_environment(env)
+        self.assertEqual(settings.reasoning_effort, "medium")
+
+        client = OpenAIResponsesClient(settings, enabled=True, transport=transport)
+        client.create_structured_response(
+            instructions="Return JSON.",
+            input_data={"sourceTitle": "x"},
+            schema_name="suggestion",
+            schema={"type": "object", "additionalProperties": False},
+        )
+        self.assertEqual(captured["body"]["model"], "gpt-6-luna")
+        self.assertEqual(captured["body"]["reasoning"], {"effort": "medium"})
+        self.assertGreaterEqual(captured["body"]["max_output_tokens"], 4096)
+        self.assertGreaterEqual(captured["timeout"], 60)
+
+    def test_preparation_title_proposal_applies_account_gpt6_luna_preference(self):
+        from unittest.mock import patch
+        from jobs.preparation_handler import _title_proposal
+        from runtime_mode import RuntimeConfig, RuntimeMode
+        from services.ai_model_settings import AccountAIPreference
+
+        captured = {}
+
+        def fake_transport(host, path, headers, body, timeout):
+            captured["body"] = json.loads(body)
+            captured["timeout"] = timeout
+            return HTTPResponse(
+                200,
+                response_document('{"title":"Sideboard VERONA Braun – Massivholz Design","attributes":[]}'),
+            )
+
+        env = {
+            "OTTORESTART_OPENAI_API_KEY": "server-secret",
+            "OTTORESTART_OPENAI_MODEL": "gpt-4o-mini",
+        }
+        config = RuntimeConfig(mode=RuntimeMode.PRODUCTION, openai_enabled=True)
+        with patch("integrations.openai_client._https_transport", side_effect=fake_transport):
+            result = _title_proposal(
+                "Sehr langer alter Produktname fuer das Sideboard Verona aus braunem Massivholz mit Tuere",
+                config,
+                env,
+                category="Sideboard",
+                ai_preference=AccountAIPreference(model="gpt-6-luna", reasoning_effort="medium"),
+            )
+        self.assertEqual(result, "Sideboard VERONA Braun – Massivholz Design")
+        self.assertEqual(captured["body"]["model"], "gpt-6-luna")
+        self.assertEqual(captured["body"]["reasoning"], {"effort": "medium"})
+
+    def test_duplicated_category_or_model_words_are_rejected_and_retried(self):
+        from services.ai_service import contains_duplicated_title_word
+
+        self.assertTrue(contains_duplicated_title_word("Gartensofa GARTENSOFA Braun – Rattan", category="Gartensofa"))
+        self.assertTrue(contains_duplicated_title_word("TV-Lowboard LOWBOARD Beige – Holzoptik", category="Lowboard"))
+        self.assertTrue(contains_duplicated_title_word("Holztisch TISCH Braun – Massivholz", category="Esstisch"))
+        self.assertFalse(contains_duplicated_title_word("Gartensofa Braun – Rattan, 294 x 294 x 230 cm", category="Gartensofa"))
+        self.assertFalse(contains_duplicated_title_word("Gartenhaus aus Holz 200 cm", category="Gartenhaus"))
+
+        responses = iter([
+            valid_output(title="Gartensofa GARTENSOFA Braun – Rattan, 294 x 294 x 230 cm", attributes=[]),
+            valid_output(title="Gartensofa Braun – Rattan, 294 x 294 x 230 cm", attributes=[]),
+        ])
+
+        class RetryDuplicateProvider:
+            settings = OpenAISettings(api_key="never-print-this", model="gpt-6-luna", reasoning_effort="medium")
+            def __init__(self):
+                self.calls = []
+            def create_structured_response(self, **kwargs):
+                self.calls.append(kwargs)
+                return next(responses)
+
+        provider = RetryDuplicateProvider()
+        ctx = SuggestionContext(
+            source_title="Designer Möbel Hochwertig Gartensofa Polster Braun Sofas Terrasse Couchen",
+            verified_facts=(),
+            taxonomy=(),
+            attribute_candidates=(),
+            product_description="294 x 294 x 230 cm",
+            category="Gartensofa",
+            bullet_points=("Rattan",),
+            allow_natural_german_rewrite=True,
+        )
+        res = AISuggestionService(provider, enabled=True).suggest(ctx)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(res.title, "Gartensofa Braun – Rattan, 294 x 294 x 230 cm")
+        self.assertIn("Gartensofa GARTENSOFA", provider.calls[1]["instructions"])
+
+        bad_service, _ = self.service(valid_output(title="Gartensofa GARTENSOFA Braun – Rattan", attributes=[]))
+        with self.assertRaises(AISuggestionError) as dup_err:
+            bad_service.suggest(ctx)
+        self.assertEqual(dup_err.exception.code, "AI_TITLE_DUPLICATE_TERM")
+
+    def test_invented_all_caps_model_names_and_unverified_numbers_are_rejected_and_retried(self):
+        ctx = SuggestionContext(
+            source_title="Designer Möbel Hochwertig Gartensofa Polster Braun Sofas Terrasse Couchen",
+            verified_facts=(),
+            taxonomy=(),
+            attribute_candidates=(),
+            product_description="294 x 294 x 230 cm",
+            category="Gartensofa",
+            bullet_points=("Rattan",),
+            allow_natural_german_rewrite=True,
+        )
+
+        # Invented ALL-CAPS model name triggers retry and falls back cleanly
+        responses = iter([
+            valid_output(title="Gartensofa MAVVA Braun – Rattan, 294 x 294 x 230 cm", attributes=[]),
+            valid_output(title="Gartensofa Braun – Rattan, 294 x 294 x 230 cm", attributes=[]),
+        ])
+
+        class RetryUnverifiedProvider:
+            settings = OpenAISettings(api_key="never-print-this", model="gpt-6-luna", reasoning_effort="medium")
+            def __init__(self):
+                self.calls = []
+            def create_structured_response(self, **kwargs):
+                self.calls.append(kwargs)
+                return next(responses)
+
+        provider = RetryUnverifiedProvider()
+        res = AISuggestionService(provider, enabled=True).suggest(ctx)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(res.title, "Gartensofa Braun – Rattan, 294 x 294 x 230 cm")
+        self.assertIn("invented or unverified term", provider.calls[1]["instructions"])
+
+        # Unverified numeric dimensions are still rejected
+        bad_service, _ = self.service(
+            valid_output(title="Gartensofa Braun – Rattan, 310 x 294 x 230 cm", attributes=[])
+        )
+        with self.assertRaises(AISuggestionError) as err:
+            bad_service.suggest(ctx)
+        self.assertEqual(err.exception.code, "AI_TITLE_UNVERIFIED_TERM")
+
+    def test_overlong_and_blacklisted_titles_are_retried_once(self):
+        ctx = SuggestionContext(
+            source_title="Sofagarnitur 3+1 Sitzer Sessel Garnitur Modern Relax Sessel Möbel Neu Luxus",
+            verified_facts=(
+                VerifiedFact("otto:attr:0:Farbe", "Farbe", "Beige"),
+                VerifiedFact("otto:attr:1:Bezug", "Bezug", "Textil"),
+                VerifiedFact("otto:attr:2:Set-Info", "Set-Info", "3 Sitzer/Sessel"),
+                VerifiedFact("otto:attr:3:Anzahl Teile", "Anzahl Teile", "2"),
+            ),
+            taxonomy=(),
+            attribute_candidates=(),
+            category="Sofa",
+            bullet_points=("Beige Sofagarnitur mit braunen Holzfüßen",),
+            allow_natural_german_rewrite=True,
+        )
+
+        # >70 chars triggers automatic length retry
+        long_responses = iter([
+            valid_output(title="Sofagarnitur 3+1 Beige – 3-Sitzer & Sessel mit Textilbezug, Holzfüßen und Wellenunterfederung", attributes=[]),
+            valid_output(title="Sofagarnitur 3+1 Beige – 3-Sitzer & Sessel, Textil, Holzfüße", attributes=[]),
+        ])
+
+        class SeqProvider:
+            settings = OpenAISettings(api_key="never-print-this", model="gpt-6-luna", reasoning_effort="medium")
+            def __init__(self, seq):
+                self._seq = seq
+                self.calls = []
+            def create_structured_response(self, **kwargs):
+                self.calls.append(kwargs)
+                return next(self._seq)
+
+        len_provider = SeqProvider(long_responses)
+        len_res = AISuggestionService(len_provider, enabled=True).suggest(ctx)
+        self.assertEqual(len(len_provider.calls), 2)
+        self.assertEqual(len_res.title, "Sofagarnitur 3+1 Beige – 3-Sitzer & Sessel, Textil, Holzfüße")
+        self.assertIn("exceeded the strict 70-character limit", len_provider.calls[1]["instructions"])
+
+        # Hard blacklist word ("Luxus") triggers automatic retry
+        spam_responses = iter([
+            valid_output(title="Luxus Sofagarnitur 3+1 Beige – 3-Sitzer & Sessel, Textil", attributes=[]),
+            valid_output(title="Sofagarnitur 3+1 Beige – 3-Sitzer & Sessel, Textil, Holzfüße", attributes=[]),
+        ])
+        spam_provider = SeqProvider(spam_responses)
+        spam_res = AISuggestionService(spam_provider, enabled=True).suggest(ctx)
+        self.assertEqual(len(spam_provider.calls), 2)
+        self.assertEqual(spam_res.title, "Sofagarnitur 3+1 Beige – 3-Sitzer & Sessel, Textil, Holzfüße")
+        self.assertIn("blacklisted promotional word", spam_provider.calls[1]["instructions"])
+
 
 if __name__ == "__main__":
     unittest.main()

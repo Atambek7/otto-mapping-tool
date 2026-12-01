@@ -182,17 +182,20 @@
   font-size: var(--text-base);
   font-weight: 600;
   cursor: pointer;
-  box-shadow: 0 4px 14px rgba(255, 90, 54, 0.25);
+  box-shadow: 0 4px 16px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.30);
   transition: background var(--dur-micro) var(--ease-out),
+              box-shadow var(--dur-micro) var(--ease-out),
               transform var(--dur-micro) var(--ease-out);
 }
 
 .login-submit-btn:hover:not(:disabled) {
   background: var(--color-accent-hover);
+  box-shadow: 0 6px 20px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.42);
   transform: translateY(-1px);
 }
 
 .login-submit-btn:active:not(:disabled) {
+  background: var(--color-accent-active, var(--color-accent-hover));
   transform: translateY(0);
 }
 

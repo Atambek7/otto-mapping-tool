@@ -2,6 +2,71 @@ export type RestartAccount = "JV" | "XL";
 export type RestartPeriod = "3M" | "12M";
 export type RestartFactoryStatus = "COMPLETE" | "NOT_COMPLETE" | "UNKNOWN";
 
+export type RestartWorkMonitorStage = "ACTIVE_DRIP" | "PAUSED_DRIP" | "PREPARATION" | "COMPLETED";
+
+export interface RestartWorkMonitorDrip {
+  batchId: string;
+  status: string;
+  name: string | null;
+  totalDays: number | null;
+  currentDay: number | null;
+  dailyTime: string | null;
+  timezone: string | null;
+  itemCount: number;
+  queuedCount: number;
+  publishedCount: number;
+  failedCount: number;
+}
+
+export interface RestartWorkMonitorItem {
+  id: string;
+  account: RestartAccount;
+  sourceType: "AFTERBUY" | "OTTO_DIRECT";
+  name: string;
+  factoryStatus: RestartFactoryStatus;
+  workStage: RestartWorkMonitorStage;
+  isHidden: boolean;
+  hasErrors: boolean;
+  totalCandidates: number;
+  publishedCount: number;
+  unresolvedCount: number;
+  readyCount: number;
+  errorCount: number;
+  editedCount: number;
+  eanAssignedCount: number;
+  period3mCount: number;
+  period12mCount: number;
+  progressPercent: number;
+  drip: RestartWorkMonitorDrip | null;
+  lastActivityAt: string | null;
+}
+
+export interface RestartWorkMonitorSummary {
+  totalInWork: number;
+  activeDripCount: number;
+  pausedDripCount: number;
+  preparationCount: number;
+  withErrorsCount: number;
+  completedCount: number;
+  totalPublished: number;
+  totalCandidates: number;
+}
+
+export interface RestartWorkMonitorResponse {
+  account: RestartAccount;
+  generatedAt: string;
+  summary: RestartWorkMonitorSummary;
+  items: RestartWorkMonitorItem[];
+}
+
+export interface RestartAiModelOption {
+  id: string;
+  label: string;
+  model: string;
+  reasoningEffort: string | null;
+  description: string;
+}
+
 export interface RestartAiStatus {
   account: RestartAccount;
   enabled: boolean;
@@ -9,6 +74,9 @@ export interface RestartAiStatus {
   available: boolean;
   state: "READY" | "DISABLED" | "NOT_CONFIGURED" | "INVALID";
   model: string | null;
+  reasoningEffort?: string | null;
+  presetId?: string | null;
+  availableModels?: RestartAiModelOption[];
 }
 
 export interface RestartSettings {
@@ -144,6 +212,8 @@ export interface RestartDiscoveryCandidatesResponse {
   page: number;
   pageSize: number;
   totalPages: number;
+  totalCount?: number;
+  candidateCount?: number;
 }
 
 export interface RestartDiscoverySchedule {
@@ -151,6 +221,8 @@ export interface RestartDiscoverySchedule {
   baselineConfirmed: boolean;
   baselineRunId: string | null;
   baselineConfirmedAt: string | null;
+  lastSuccessfulCutoff?: string | null;
+  nextWindowFrom?: string | null;
   enabled: boolean;
   timezone: string;
   weekday: number;
@@ -164,6 +236,14 @@ export interface RestartFactory {
   account: RestartAccount;
   name: string;
   status: RestartFactoryStatus;
+  isHidden?: boolean;
+  hasActiveDrip?: boolean;
+  dripStatus?: string | null;
+  dripCompleted?: boolean;
+  dripPublishedCount?: number;
+  dripTotalCount?: number;
+  touched?: boolean;
+  workTier?: number;
   totalCandidates: number;
   publishedCount: number;
   readyCount: number;
@@ -188,6 +268,10 @@ export interface RestartFactoryListResponse {
   items: RestartFactory[];
   count: number;
   totalCount: number;
+  hiddenCount?: number;
+  activeDripCount?: number;
+  withPublishedCount?: number;
+  withNewCount?: number;
   completeCount: number;
   notCompleteCount: number;
   unknownCount: number;
@@ -459,6 +543,36 @@ export interface RestartDripSchedulePreview {
   publicationEnabled: false;
 }
 
+export type RestartEventTone = "success" | "error" | "progress" | "info" | "settings";
+export type RestartEventView = "important" | "all";
+
+export interface RestartEventSummary {
+  allCount: number;
+  importantCount: number;
+  toneCounts: {
+    all: number;
+    success: number;
+    error: number;
+    progress: number;
+    info: number;
+    settings: number;
+  };
+}
+
+export interface RestartEventContext {
+  productTitle?: string | null;
+  sourceEan?: string | null;
+  newEan?: string | null;
+  targetSku?: string | null;
+  factoryName?: string | null;
+  batchName?: string | null;
+  period?: string | null;
+  actor?: string | null;
+  candidateEpisodeId?: string | null;
+  imageUrl?: string | null;
+  errorDetails?: unknown;
+}
+
 export interface RestartEvent {
   id: string;
   account: RestartAccount;
@@ -467,7 +581,14 @@ export interface RestartEvent {
   entityId: string;
   summary: string;
   metadata: Record<string, unknown>;
+  tone?: RestartEventTone;
+  important?: boolean;
+  context?: RestartEventContext;
   createdAt: string;
+}
+
+export interface RestartEventPage extends RestartPage<RestartEvent> {
+  summary?: RestartEventSummary;
 }
 
 export interface RestartCreateBatchRequest {
@@ -506,7 +627,7 @@ export interface RestartOverview {
 export interface RestartProduct {
   id: string;
   candidateEpisodeId: string;
-  savedEdit?: { title: string; category: string; attributes: Record<string, string>; version: number } | null;
+  savedEdit?: { title: string; category: string; attributes: Record<string, string>; priceCents?: number | null; version: number } | null;
   sourceProductId: string;
   account: RestartAccount;
   dataScope: "LEGACY_UNVERIFIED" | "PRODUCTION";
@@ -528,6 +649,8 @@ export interface RestartProduct {
   currentRevisionNumber: number | null;
   targetSku: string | null;
   newEan: string | null;
+  onlineMarketplaceStatus?: string | null;
+  ottoShopUrl?: string | null;
   title: string | null;
   sourceTitle?: string | null;
   draftTitle?: string | null;
@@ -563,6 +686,10 @@ export interface RestartProduct {
   errorTitles: string[];
   lastModified: string | null;
   lastCheckedAt: string | null;
+  firstDetectedAt?: string | null;
+  seenAt?: string | null;
+  isNew?: boolean;
+  operatorActions?: Record<string, { at?: string; by?: string }>;
 }
 
 export interface RestartProductListResponse {
@@ -580,6 +707,7 @@ export interface RestartProductListResponse {
     count12m: number;
     statusCounts: Record<string, number>;
     over70Count: number;
+    newCount?: number;
     categories: string[];
   } | null;
 }
@@ -693,9 +821,13 @@ export interface RestartProductListOptions extends RestartListOptions {
   query?: string;
   category?: string;
   titleOver70?: boolean;
+  newOnly?: boolean;
+  publication?: "all" | "hide" | "only";
+  pinNew?: boolean;
   sortBy?: "name" | "ean" | "price" | "category" | "status";
   sortDir?: "asc" | "desc";
   includeMetrics?: boolean;
+  includeAttributes?: boolean;
 }
 
 export interface RestartEanEntry {
@@ -769,6 +901,9 @@ export interface RestartLibraryLink {
   } | null;
   processingConfirmed: boolean;
   onlineConfirmed: boolean;
+  historicalSource?: string | null;
+  oldPriceCents?: number | null;
+  targetPriceCents?: number | null;
   availability: {
     stock: {
       status: string;
@@ -892,6 +1027,8 @@ export interface RestartListOptions {
   page?: number;
   pageSize?: number;
   query?: string;
+  tone?: RestartEventTone | "all";
+  view?: RestartEventView;
   signal?: AbortSignal;
 }
 

@@ -3,12 +3,13 @@
 import { useState } from "react";
 import { Check, ChevronDown, Store } from "lucide-react";
 import { useRestartAccount } from "@/features/state/restart-account";
-import { useTranslation } from "@/features/i18n";
+import { useTranslation, useLocaleText } from "@/features/i18n";
 
 type Account = "JV" | "XL";
 
 export function AccountSwitcher() {
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
   const { account, choose: chooseAccount } = useRestartAccount();
   const [open, setOpen] = useState(false);
 
@@ -32,7 +33,7 @@ export function AccountSwitcher() {
         <ChevronDown size={14} />
       </button>
       {open && (
-        <div className="account-menu" role="listbox" aria-label="Аккаунт OTTO">
+        <div className="account-menu" role="listbox" aria-label={tr("Аккаунт OTTO", "OTTO Account")}>
           {(["JV", "XL"] as const).map((option) => (
             <button
               type="button"

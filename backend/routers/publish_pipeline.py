@@ -212,23 +212,33 @@ async def preview_pipeline(
         )
 
     # Calculate metrics
-    already_published = sum(1 for m in raw_mappings if m.status == "Published")
+    already_published = sum(1 for m in raw_mappings if m.status == "Published" and not m.needs_republish)
+    republish_products = sum(
+        1 for m in raw_mappings
+        if m.status == "Published" and bool(m.needs_republish) and bool(m.category_id)
+    )
     ready_products = sum(1 for m in raw_mappings if m.status == "Ready")
     incomplete_mappings = len(raw_mappings) - ready_products
 
-    # Drip Feed distributes Ready products and Error products with category
-    eligible_mappings = [m for m in raw_mappings if m.status in ("Ready", "Error") and bool(m.category_id)]
+    # Drip Feed distributes Ready products, Error products with category, and edited Published products (needs_republish=True)
+    eligible_mappings = [
+        m for m in raw_mappings
+        if bool(m.category_id) and (
+            m.status in ("Ready", "Error")
+            or (m.status == "Published" and bool(m.needs_republish))
+        )
+    ]
     error_products = sum(1 for m in eligible_mappings if m.status == "Error")
-    
+
     if req.exclude_published:
-        mappings = [m for m in eligible_mappings if m.status != "Published"]
+        mappings = [m for m in eligible_mappings if m.status != "Published" or bool(m.needs_republish)]
     else:
         mappings = eligible_mappings
 
     if not mappings:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Нет товаров со статусом 'Готов' или 'Ошибка' (с категорией) для фабрики '{factory_id}'."
+            detail=f"Нет товаров со статусом 'Готов', 'Ошибка' или 'Опубликован (Изменён)' (с категорией) для фабрики '{factory_id}'."
         )
 
     mappings, _attrs_by_ean, blocked_legal = _partition_legal_eligible_mappings(
@@ -314,6 +324,7 @@ async def preview_pipeline(
         "total_factory_products": len(auth_eans) if auth_eans else len(raw_mappings),
         "total_products": len(items),
         "already_published": already_published,
+        "republish_products": republish_products,
         "ready_products": ready_products,
         "error_products": error_products,
         "incomplete_mappings": incomplete_mappings,
@@ -396,7 +407,10 @@ async def create_pipeline_plan(
             query = query.filter(models.ProductMapping.product_ean.in_(auth_res.eans))
 
     if req.exclude_published:
-        query = query.filter(models.ProductMapping.status != "Published")
+        query = query.filter(
+            (models.ProductMapping.status != "Published")
+            | (models.ProductMapping.needs_republish.is_(True))
+        )
 
     mappings = query.all()
     if not mappings:
@@ -405,12 +419,18 @@ async def create_pipeline_plan(
             detail=f"No products found for factory '{factory_id}' and account '{req.account_name.value}'."
         )
 
-    # Filter strictly eligible products (Ready or Error with category)
-    eligible_mappings = [m for m in mappings if m.status in ("Ready", "Error") and bool(m.category_id)]
+    # Filter eligible products (Ready, Error, or edited Published with needs_republish=True, all with category)
+    eligible_mappings = [
+        m for m in mappings
+        if bool(m.category_id) and (
+            m.status in ("Ready", "Error")
+            or (m.status == "Published" and bool(m.needs_republish))
+        )
+    ]
     if not eligible_mappings:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Ни один из выбранных товаров не готов к публикации на Otto (статус должен быть 'Готов' или 'Ошибка' с выбранной категорией)."
+            detail="Ни один из выбранных товаров не готов к публикации на Otto (статус должен быть 'Готов', 'Ошибка' или 'Опубликован (Изменён)' с выбранной категорией)."
         )
     mappings = eligible_mappings
 

@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-from services.gtin_service import identity_conflict, valid_ean13, validate_gtin_eligibility
+from services.gtin_service import identity_conflict, identity_conflicts_batch, valid_ean13, validate_gtin_eligibility
 
 PRODUCTION_SCOPE = "PRODUCTION"
 LEGACY_SCOPE = "LEGACY_UNVERIFIED"
@@ -82,10 +82,12 @@ def import_pool_entries(
     if len(set(eans)) != len(eans):
         raise EanPoolError("DUPLICATE_EAN", "Duplicate EAN values are not allowed in one import.")
 
-    # Serialize global identity checks by EAN, not by account. This keeps one
-    # free identifier from being imported into JV and XL concurrently.
-    for ean in sorted(eans):
-        conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:ean, 0))"), {"ean": ean})
+    # Serialize global identity checks with one import-scoped lock instead of
+    # acquiring up to 10,000 per-EAN locks inside a single transaction.
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": "ottorestart-ean-pool-import"},
+    )
 
     existing: list[str] = []
     for offset in range(0, len(eans), 500):
@@ -108,9 +110,10 @@ def import_pool_entries(
             {"count": len(existing), "samples": existing[:25]},
         )
 
+    conflicts = identity_conflicts_batch(conn, eans, account) if data_scope == PRODUCTION_SCOPE else set()
     rows = []
     for ean in eans:
-        conflict = identity_conflict(conn, ean, account) if data_scope == PRODUCTION_SCOPE else False
+        conflict = ean in conflicts
         eligible = data_scope == PRODUCTION_SCOPE and not conflict
         rows.append(
             {
@@ -125,25 +128,24 @@ def import_pool_entries(
                 "verified": eligible,
             }
         )
-    conn.execute(
-        text(
-            """
-            INSERT INTO ean_pool (
-                ean, account, status, data_scope, provenance_source, eligibility_status,
-                imported_by, imported_at, verified_by, verified_at,
-                quarantined_at, quarantine_reason, updated_at
-            ) VALUES (
-                :ean, :account, :status, :data_scope, :provenance, :eligibility,
-                :actor, CURRENT_TIMESTAMP,
-                CASE WHEN :verified THEN :actor ELSE NULL END,
-                CASE WHEN :verified THEN CURRENT_TIMESTAMP ELSE NULL END,
-                CASE WHEN :status = 'QUARANTINED' THEN CURRENT_TIMESTAMP ELSE NULL END,
-                :reason, CURRENT_TIMESTAMP
-            )
-            """
-        ),
-        rows,
+    insert_stmt = text(
+        """
+        INSERT INTO ean_pool (
+            ean, account, status, data_scope, provenance_source, eligibility_status,
+            imported_by, imported_at, verified_by, verified_at,
+            quarantined_at, quarantine_reason, updated_at
+        ) VALUES (
+            :ean, :account, :status, :data_scope, :provenance, :eligibility,
+            :actor, CURRENT_TIMESTAMP,
+            CASE WHEN :verified THEN :actor ELSE NULL END,
+            CASE WHEN :verified THEN CURRENT_TIMESTAMP ELSE NULL END,
+            CASE WHEN :status = 'QUARANTINED' THEN CURRENT_TIMESTAMP ELSE NULL END,
+            :reason, CURRENT_TIMESTAMP
+        )
+        """
     )
+    for offset in range(0, len(rows), 500):
+        conn.execute(insert_stmt, rows[offset : offset + 500])
     return {
         "account": account,
         "dataScope": data_scope,

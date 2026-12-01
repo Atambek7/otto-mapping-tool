@@ -7,12 +7,14 @@ import type { RestartAccount, RestartSettings } from "@/features/api/types";
 import {
   buildBatchBannerViewModel,
   buildPlanningBannerViewModel,
-  pickBannerBatch,
+  isBatchPublishedComplete,
   pickBannerPlanningRequest,
+  rankBannerBatches,
   resolveDripApiFactoryId,
   type DripBannerViewModel,
 } from "@/features/catalogs/drip-banner-utils";
 import { dripFeedService } from "@/features/catalogs/drip-feed-service";
+import { useLocaleText } from "@/features/i18n";
 
 const api = new RestartApiClient();
 const POLL_INTERVAL_MS = 10_000;
@@ -27,18 +29,18 @@ export interface ActiveDripFeedBannerProps {
   onPlanMutated?: (message?: string) => void;
 }
 
-function idempotencyKey(action: string): string {
+function idempotencyKey(action: string, errMsg: string): string {
   if (!globalThis.crypto?.randomUUID) {
-    throw new Error("Браузер не поддерживает безопасные ключи повторного запроса.");
+    throw new Error(errMsg);
   }
   return `drip-banner-${action}-${globalThis.crypto.randomUUID()}`;
 }
 
-function readableBannerError(error: unknown): string {
+function readableBannerError(error: unknown, fallback: string): string {
   if (error instanceof RestartApiError) {
     return `${error.message} (${error.code})`;
   }
-  return error instanceof Error ? error.message : "Не удалось обновить состояние Drip Feed.";
+  return error instanceof Error ? error.message : fallback;
 }
 
 export function ActiveDripFeedBanner({
@@ -50,6 +52,7 @@ export function ActiveDripFeedBanner({
   onOpenQueue,
   onPlanMutated,
 }: ActiveDripFeedBannerProps) {
+  const { tr, isEn } = useLocaleText();
   const [banner, setBanner] = useState<DripBannerViewModel | null>(null);
   const [settings, setSettings] = useState<RestartSettings | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -82,15 +85,15 @@ export function ActiveDripFeedBanner({
         setBanner({
           kind: "batch",
           id: String(plan.id),
-          title: `Активный Drip Feed: День ${plan.current_day} из ${plan.total_days}`,
-          statusText: isPaused ? "НА ПАУЗЕ" : "ВЫПОЛНЯЕТСЯ",
+          title: tr(`Активный Drip Feed: День ${plan.current_day} из ${plan.total_days}`, `Active Drip Feed: Day ${plan.current_day} of ${plan.total_days}`),
+          statusText: isPaused ? tr("НА ПАУЗЕ", "PAUSED") : tr("ВЫПОЛНЯЕТСЯ", "RUNNING"),
           statusTone: isPaused ? "paused" : "running",
           isPaused,
           isAnimated: !isPaused,
           currentDay: plan.current_day,
           totalDays: plan.total_days,
           dailyTime: plan.daily_time || "09:00",
-          timezoneLabel: "Берлин",
+          timezoneLabel: tr("Берлин", "Berlin"),
           totalItems: total,
           publishedCount: published,
           processingCount: processing,
@@ -121,21 +124,36 @@ export function ActiveDripFeedBanner({
         if (signal?.aborted || currentAccountRef.current !== account) return;
 
         const scopedBatches = batchesRes.items.filter((item) => item.account === account);
-        const pickedBatch = pickBannerBatch(scopedBatches);
+        const candidates = rankBannerBatches(scopedBatches);
 
-        if (pickedBatch) {
-          const fullBatch = await api.getDripBatch(pickedBatch.id, account, signal);
+        if (candidates.length > 0) {
+          const headCandidates = candidates.slice(0, 3);
+          const headBatches = await Promise.all(
+            headCandidates.map((candidate) => api.getDripBatch(candidate.id, account, signal)),
+          );
           if (signal?.aborted || currentAccountRef.current !== account) return;
-          if (fullBatch.account !== account) return;
-          setBanner(buildBatchBannerViewModel(fullBatch));
-          setActionError("");
-          return;
+          for (const fullBatch of headBatches) {
+            if (fullBatch.account !== account) continue;
+            if (isBatchPublishedComplete(fullBatch)) continue;
+            setBanner(buildBatchBannerViewModel(fullBatch, new Date(), isEn));
+            setActionError("");
+            return;
+          }
+          for (const candidate of candidates.slice(3)) {
+            const fullBatch = await api.getDripBatch(candidate.id, account, signal);
+            if (signal?.aborted || currentAccountRef.current !== account) return;
+            if (fullBatch.account !== account) continue;
+            if (isBatchPublishedComplete(fullBatch)) continue;
+            setBanner(buildBatchBannerViewModel(fullBatch, new Date(), isEn));
+            setActionError("");
+            return;
+          }
         }
 
         const scopedPlanning = planningRes.items.filter((item) => item.account === account);
         const pendingPlan = pickBannerPlanningRequest(scopedPlanning);
         if (pendingPlan) {
-          setBanner(buildPlanningBannerViewModel(pendingPlan));
+          setBanner(buildPlanningBannerViewModel(pendingPlan, isEn));
           setActionError("");
           return;
         }
@@ -145,7 +163,7 @@ export function ActiveDripFeedBanner({
         // Keep last visible state cleanly on transient network/polling hiccups
       }
     },
-    [account, apiFactoryId, apiSourceType, demoFactoryId, demoMode],
+    [account, apiFactoryId, apiSourceType, demoFactoryId, demoMode, isEn, tr],
   );
 
   // Reset banner on account or factory switch to avoid cross-account flicker
@@ -202,7 +220,7 @@ export function ActiveDripFeedBanner({
       if (action === "pause" || action === "resume") {
         dripFeedService.togglePlanPause(planId);
       } else {
-        if (!window.confirm("Отменить активный Drip Feed план (DEMO)?")) return;
+        if (!window.confirm(tr("Отменить активный Drip Feed план (DEMO)?", "Cancel active Drip Feed plan (DEMO)?"))) return;
         dripFeedService.cancelPlan(planId);
       }
       setLocalRefreshTick((t) => t + 1);
@@ -223,7 +241,7 @@ export function ActiveDripFeedBanner({
           if (currentAccountRef.current !== account) return;
           setSettings(currentSettings);
         } catch (err) {
-          setActionError(readableBannerError(err));
+          setActionError(readableBannerError(err, tr("Не удалось обновить состояние Drip Feed.", "Failed to refresh Drip Feed state.")));
           return;
         }
       }
@@ -233,14 +251,20 @@ export function ActiveDripFeedBanner({
           currentSettings.publication.productWriteEnabled,
       );
       const confirmed = window.confirm(
-        `Подтвердить действие: продолжить расписание «${batch.name}» (${account})? Worker повторно проверит поколение, QC и серверные флаги.${writesEnabled ? " По текущим флагам отправка товара в OTTO может быть разрешена после этих проверок." : " Отправка в OTTO сейчас заблокирована серверными флагами."}`,
+        tr(
+          `Подтвердить действие: продолжить расписание «${batch.name}» (${account})? Worker повторно проверит поколение, QC и серверные флаги.${writesEnabled ? " По текущим флагам отправка товара в OTTO может быть разрешена после этих проверок." : " Отправка в OTTO сейчас заблокирована серверными флагами."}`,
+          `Confirm action: resume schedule "${batch.name}" (${account})? Worker will re-check generation, QC, and server flags.${writesEnabled ? " Under current flags, product submission to OTTO may proceed after these checks." : " Product submission to OTTO is currently blocked by server flags."}`,
+        ),
       );
       if (!confirmed) return;
     }
 
     if (action === "cancel") {
       const confirmed = window.confirm(
-        `Отменить будущие задания расписания «${batch.name}»? Уже начатые внешние операции не затрагиваются.`,
+        tr(
+          `Отменить будущие задания расписания «${batch.name}»? Уже начатые внешние операции не затрагиваются.`,
+          `Cancel future jobs in schedule "${batch.name}"? Already started external operations are unaffected.`,
+        ),
       );
       if (!confirmed) return;
     }
@@ -252,18 +276,18 @@ export function ActiveDripFeedBanner({
         account,
         action,
         batch.version,
-        idempotencyKey(action),
+        idempotencyKey(action, tr("Браузер не поддерживает безопасные ключи повторного запроса.", "Browser does not support secure idempotency keys.")),
       );
       setLocalRefreshTick((t) => t + 1);
       onPlanMutated?.(
         action === "pause"
-          ? "Drip Feed поставлен на паузу."
+          ? tr("Drip Feed поставлен на паузу.", "Drip Feed paused.")
           : action === "resume"
-            ? "Drip Feed возобновлён."
-            : "План Drip Feed отменён.",
+            ? tr("Drip Feed возобновлён.", "Drip Feed resumed.")
+            : tr("План Drip Feed отменён.", "Drip Feed plan cancelled."),
       );
     } catch (err) {
-      setActionError(readableBannerError(err));
+      setActionError(readableBannerError(err, tr("Не удалось обновить состояние Drip Feed.", "Failed to refresh Drip Feed state.")));
     } finally {
       setBusyAction(null);
     }
@@ -276,7 +300,7 @@ export function ActiveDripFeedBanner({
   return (
     <section
       className={`otto-drip-banner is-${banner.statusTone}`}
-      aria-label="Активное состояние Drip Feed"
+      aria-label={tr("Активное состояние Drip Feed", "Active Drip Feed status")}
     >
       <div className="otto-drip-banner-main">
         <div
@@ -296,31 +320,31 @@ export function ActiveDripFeedBanner({
 
           <div className="otto-drip-banner-meta">
             <span>
-              Ежедневно в {banner.dailyTime} ({banner.timezoneLabel})
+              {tr("Ежедневно в", "Daily at")} {banner.dailyTime} ({banner.timezoneLabel})
             </span>
             <span className="otto-drip-banner-dot">·</span>
             {isPlanning ? (
               <span>
-                Подготовлено:{" "}
+                {tr("Подготовлено:", "Prepared:")}{" "}
                 <strong className="otto-drip-banner-published">
                   {banner.preparedCount}
                 </strong>{" "}
-                / {banner.totalItems} товаров
+                / {banner.totalItems} {tr("товаров", "items")}
               </span>
             ) : (
               <span>
-                Опубликовано:{" "}
+                {tr("Опубликовано:", "Published:")}{" "}
                 <strong className="otto-drip-banner-published">
                   {banner.publishedCount}
                 </strong>{" "}
-                / {banner.totalItems} товаров
+                / {banner.totalItems} {tr("товаров", "items")}
               </span>
             )}
             {banner.processingCount > 0 && (
               <>
                 <span className="otto-drip-banner-dot">·</span>
                 <span className="otto-drip-banner-processing">
-                  В обработке: <strong>{banner.processingCount}</strong>
+                  {tr("В обработке:", "Processing:")} <strong>{banner.processingCount}</strong>
                 </span>
               </>
             )}
@@ -328,7 +352,7 @@ export function ActiveDripFeedBanner({
               <>
                 <span className="otto-drip-banner-dot">·</span>
                 <span className="otto-drip-banner-errors">
-                  Ошибок: {banner.errorsCount}
+                  {tr("Ошибок:", "Errors:")} {banner.errorsCount}
                 </span>
               </>
             )}
@@ -373,7 +397,7 @@ export function ActiveDripFeedBanner({
           }
         >
           <Layers size={14} />
-          <span>Список товаров</span>
+          <span>{tr("Список товаров", "Item list")}</span>
         </button>
 
         {!isPlanning && (banner.statusTone === "running" || banner.statusTone === "scheduled") && (
@@ -384,7 +408,7 @@ export function ActiveDripFeedBanner({
             onClick={() => void handleBatchAction("pause")}
           >
             <Pause size={14} />
-            <span>{busyAction === "pause" ? "Пауза…" : "Пауза"}</span>
+            <span>{busyAction === "pause" ? tr("Пауза…", "Pausing…") : tr("Пауза", "Pause")}</span>
           </button>
         )}
 
@@ -396,7 +420,7 @@ export function ActiveDripFeedBanner({
             onClick={() => void handleBatchAction("resume")}
           >
             <Play size={14} />
-            <span>{busyAction === "resume" ? "Запуск…" : "Продолжить"}</span>
+            <span>{busyAction === "resume" ? tr("Запуск…", "Resuming…") : tr("Продолжить", "Resume")}</span>
           </button>
         )}
 
@@ -408,7 +432,7 @@ export function ActiveDripFeedBanner({
             onClick={() => void handleBatchAction("cancel")}
           >
             <X size={14} />
-            <span>{busyAction === "cancel" ? "Отмена…" : "Отменить"}</span>
+            <span>{busyAction === "cancel" ? tr("Отмена…", "Cancelling…") : tr("Отменить", "Cancel")}</span>
           </button>
         )}
 
@@ -417,8 +441,8 @@ export function ActiveDripFeedBanner({
           className="otto-drip-banner-refresh"
           onClick={() => void handleManualRefresh()}
           disabled={refreshing || busyAction !== null}
-          title="Обновить состояние Drip Feed"
-          aria-label="Обновить состояние Drip Feed"
+          title={tr("Обновить состояние Drip Feed", "Refresh Drip Feed status")}
+          aria-label={tr("Обновить состояние Drip Feed", "Refresh Drip Feed status")}
         >
           <RefreshCw size={15} className={refreshing ? "spin-icon" : ""} />
         </button>

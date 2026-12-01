@@ -98,6 +98,113 @@ class OttoMarketClient:
 
         return {"status_code": 429, "request_attempted": True, "error": "Max retries reached due to rate limits."}
 
+    def update_prices(self, payload: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Batch-update product variation prices via POST /v5/products/prices (max 500 items per call)."""
+        try:
+            token = self.get_access_token()
+        except Exception as e:
+            return {"status_code": 401, "request_attempted": False, "error": f"Failed to acquire Otto access token: {e}"}
+
+        url = f"{self.base_url}/v5/products/prices"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+
+        max_retries = 3
+        backoff = 2
+
+        for attempt in range(max_retries):
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
+                if response.status_code == 429 and attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+
+                try:
+                    result = response.json()
+                except ValueError:
+                    result = {"status_code": response.status_code, "text": response.text}
+
+                return {
+                    "status_code": response.status_code,
+                    "request_attempted": True,
+                    "response": result,
+                }
+            except requests.exceptions.Timeout as e:
+                logging.warning(f"[OttoMarketClient] Timeout updating prices (attempt {attempt + 1}/{max_retries}): {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+                return {"status_code": 504, "request_attempted": True, "error": f"Otto API request timed out after {self.timeout}s: {e}"}
+            except requests.exceptions.RequestException as e:
+                logging.warning(f"[OttoMarketClient] Network error updating prices (attempt {attempt + 1}/{max_retries}): {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+                return {"status_code": 502, "request_attempted": True, "error": f"Otto API network connection error: {e}"}
+
+        return {"status_code": 429, "request_attempted": True, "error": "Max retries reached due to rate limits."}
+
+    def update_active_status(self, skus: List[str], active: bool = False) -> Dict[str, Any]:
+        """Batch-update product active status via POST /v5/products/active-status (max 500 SKUs per call)."""
+        try:
+            token = self.get_access_token()
+        except Exception as e:
+            return {"status_code": 401, "request_attempted": False, "error": f"Failed to acquire Otto access token: {e}"}
+
+        url = f"{self.base_url}/v5/products/active-status"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "status": [{"sku": str(sku).strip(), "active": bool(active)} for sku in skus if str(sku).strip()]
+        }
+        if not payload["status"]:
+            return {"status_code": 200, "request_attempted": False, "response": {"status": []}}
+
+        max_retries = 3
+        backoff = 2
+
+        for attempt in range(max_retries):
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
+                if response.status_code == 429 and attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+
+                try:
+                    result = response.json()
+                except ValueError:
+                    result = {"status_code": response.status_code, "text": response.text}
+
+                return {
+                    "status_code": response.status_code,
+                    "request_attempted": True,
+                    "response": result,
+                }
+            except requests.exceptions.Timeout as e:
+                logging.warning(f"[OttoMarketClient] Timeout updating active-status (attempt {attempt + 1}/{max_retries}): {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+                return {"status_code": 504, "request_attempted": True, "error": f"Otto API request timed out after {self.timeout}s: {e}"}
+            except requests.exceptions.RequestException as e:
+                logging.warning(f"[OttoMarketClient] Network error updating active-status (attempt {attempt + 1}/{max_retries}): {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+                return {"status_code": 502, "request_attempted": True, "error": f"Otto API network connection error: {e}"}
+
+        return {"status_code": 429, "request_attempted": True, "error": "Max retries reached due to rate limits."}
+
     def get_update_task(self, task_href_or_id: str) -> Dict[str, Any]:
         try:
             token = self.get_access_token()

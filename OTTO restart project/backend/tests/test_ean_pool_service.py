@@ -423,3 +423,46 @@ class EanPoolServicePostgresTests(unittest.TestCase):
             result = reserve_ean_for_operation(connection, account="JV", operation_id=jv_operation_id, approved_evidence_types=APPROVED_EVIDENCE_TYPES)
         self.assertEqual(result["code"], "POOL_EXHAUSTED")
         self.assertIsNone(result["ean"])
+
+    def test_large_batch_import_uses_batch_conflict_check_and_chunks(self) -> None:
+        batch_eans = [ean13(50000 + idx) for idx in range(1200)]
+        conflicting_ean = batch_eans[777]
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO source_products (id, account, source_type, aftercool_ean, original_title, data_scope) "
+                    "VALUES (:id, 'JV', 'AFTERCOOL', :ean, 'existing catalog conflict', 'PRODUCTION')"
+                ),
+                {"id": str(uuid.uuid4()), "ean": conflicting_ean},
+            )
+            result = import_pool_entries(
+                connection,
+                account="XL",
+                eans=batch_eans,
+                actor="bulk-tester",
+                data_scope="PRODUCTION",
+            )
+        self.assertEqual(result["importedCount"], 1200)
+        self.assertEqual(result["ineligibleCount"], 1)
+        self.assertEqual(result["status"], "PARTIAL_QUARANTINE")
+        with self.engine.connect() as connection:
+            total = connection.execute(
+                text("SELECT COUNT(*) FROM ean_pool WHERE account='XL' AND data_scope='PRODUCTION'")
+            ).scalar_one()
+            quarantined = connection.execute(
+                text(
+                    "SELECT status, eligibility_status, quarantine_reason "
+                    "FROM ean_pool WHERE account='XL' AND ean=:ean"
+                ),
+                {"ean": conflicting_ean},
+            ).one()
+            clean = connection.execute(
+                text(
+                    "SELECT status, eligibility_status "
+                    "FROM ean_pool WHERE account='XL' AND ean=:ean"
+                ),
+                {"ean": batch_eans[0]},
+            ).one()
+        self.assertEqual(int(total), 1200)
+        self.assertEqual(tuple(quarantined), ("QUARANTINED", "INELIGIBLE", "IDENTITY_CONFLICT"))
+        self.assertEqual(tuple(clean), ("AVAILABLE", "ELIGIBLE"))

@@ -4,7 +4,7 @@ import { DemoReviewService, ReviewProblem } from "@/features/review/demo-service
 import { DemoQueueService } from "@/features/queue/demo-queue-service";
 import { DemoWorkspaceService } from "@/features/demo/service";
 import { SESSION_COOKIE as AUTH_COOKIE, verifySessionToken } from "@/features/auth/session";
-import { verifyCsrf } from "@/features/auth/csrf";
+import { isSecureRequest, verifyCsrf } from "@/features/auth/csrf";
 import type { RestartAccount, RestartPeriod } from "@/features/api/types";
 import type { ReviewAction, ReviewPatch } from "@/features/review/types";
 
@@ -127,7 +127,7 @@ async function handle(request: NextRequest, context: Context) {
       } else throw new ReviewProblem(404, "NOT_FOUND", "Демо-маршрут не найден.");
     }
     const response = NextResponse.json(result, { headers: { "Cache-Control": "no-store", "X-OttoRestart-Mode": "DEMO" } });
-    response.cookies.set(COOKIE, sessionId!, { httpOnly: true, sameSite: "strict", secure: request.nextUrl.protocol === "https:", path: "/restart/api/demo", maxAge: TTL / 1000 });
+    response.cookies.set(COOKIE, sessionId!, { httpOnly: true, sameSite: "strict", secure: isSecureRequest(request), path: "/restart/api/demo", maxAge: TTL / 1000 });
     return response;
   } catch (cause) {
     // Structural check also recognizes ReviewProblem instances retained across

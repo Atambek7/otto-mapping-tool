@@ -40,7 +40,7 @@ from migration_runner import (
 class MigrationDiscoveryTests(unittest.TestCase):
     def test_discovery_uses_only_contiguous_postgresql_migrations(self) -> None:
         migrations = discover_migrations()
-        self.assertEqual([migration.version for migration in migrations], list(range(1, 26)))
+        self.assertEqual([migration.version for migration in migrations], list(range(1, 35)))
         self.assertTrue(all(migration.name != SQLITE_BASELINE for migration in migrations))
         self.assertEqual(migrations[0].name, "0001_postgres_initial.sql")
 
@@ -196,20 +196,20 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
     def test_fresh_upgrade_and_repeat_are_transactionally_idempotent(self) -> None:
         engine = self.make_engine()
         first = upgrade(engine)
-        self.assertEqual(first.applied_versions, tuple(range(1, 26)))
+        self.assertEqual(first.applied_versions, tuple(range(1, 35)))
         self.assertEqual(first.adopted_legacy_versions, ())
-        self.assertEqual(first.head_version, 25)
-        self.assertEqual(check_schema_head(engine).current_version, 25)
+        self.assertEqual(first.head_version, 34)
+        self.assertEqual(check_schema_head(engine).current_version, 34)
 
         second = upgrade(engine)
         self.assertEqual(second.applied_versions, ())
         self.assertEqual(second.adopted_legacy_versions, ())
-        self.assertEqual(second.head_version, 25)
+        self.assertEqual(second.head_version, 34)
 
     def test_drip_schedule_snapshot_migration_round_trips_empty_schema(self) -> None:
         engine = self.make_engine()
         upgrade(engine)
-        self.assertEqual(check_schema_head(engine).current_version, 25)
+        self.assertEqual(check_schema_head(engine).current_version, 34)
 
         # The PostgreSQL baseline seeds reference tables, so empty only this
         # throwaway database before exercising the runner's guarded downgrade.
@@ -225,7 +225,7 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
                 + " RESTART IDENTITY CASCADE"
             )
 
-        self.assertEqual(downgrade(engine, 22), (25, 24, 23))
+        self.assertEqual(downgrade(engine, 22), (34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23))
         with engine.connect() as connection:
             item_columns = set(connection.execute(text(
                 "SELECT column_name FROM information_schema.columns "
@@ -235,12 +235,14 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
                 "SELECT column_name FROM information_schema.columns "
                 "WHERE table_schema='public' AND table_name='restart_plan_requests'"
             )).scalars())
+            ai_table = connection.execute(text("SELECT to_regclass('public.account_ai_settings')")).scalar_one()
         self.assertNotIn("scheduled_at", item_columns)
         self.assertNotIn("category_snapshot", item_columns)
         self.assertNotIn("processing_started_at", request_columns)
+        self.assertIsNone(ai_table)
 
-        self.assertEqual(upgrade(engine).applied_versions, (23, 24, 25))
-        self.assertEqual(check_schema_head(engine).current_version, 25)
+        self.assertEqual(upgrade(engine).applied_versions, (23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34))
+        self.assertEqual(check_schema_head(engine).current_version, 34)
 
     def test_failed_revision_rolls_back_its_ddl_and_history_row(self) -> None:
         engine = self.make_engine()
@@ -258,7 +260,7 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
             probe = connection.execute(text("SELECT to_regclass('public.transaction_probe')")).scalar_one()
         self.assertEqual(versions, [1])
         self.assertIsNone(probe)
-        self.assertEqual(upgrade(engine).applied_versions, tuple(range(2, 26)))
+        self.assertEqual(upgrade(engine).applied_versions, tuple(range(2, 35)))
 
     def test_startup_schema_check_does_not_create_metadata(self) -> None:
         engine = self.make_engine()
@@ -295,8 +297,8 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
 
         report = upgrade(engine)
         self.assertEqual(report.applied_versions, ())
-        self.assertEqual(report.adopted_legacy_versions, tuple(range(1, 26)))
-        self.assertEqual(check_schema_head(engine).current_version, 25)
+        self.assertEqual(report.adopted_legacy_versions, tuple(range(1, 35)))
+        self.assertEqual(check_schema_head(engine).current_version, 34)
         with engine.connect() as connection:
             self.assertEqual(
                 connection.execute(
@@ -321,8 +323,8 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             reports = list(executor.map(lambda _: run_upgrade(), range(2)))
-        self.assertEqual(sorted(len(report.applied_versions) for report in reports), [0, 25])
-        self.assertTrue(all(report.head_version == 25 for report in reports))
+        self.assertEqual(sorted(len(report.applied_versions) for report in reports), [0, 34])
+        self.assertTrue(all(report.head_version == 34 for report in reports))
 
     def test_changed_checksum_is_rejected(self) -> None:
         engine = self.make_engine()
@@ -337,7 +339,7 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
         upgrade(engine)
         with self.assertRaises(UnsafeDowngrade):
             downgrade(engine, 0)
-        self.assertEqual(check_schema_head(engine).current_version, 25)
+        self.assertEqual(check_schema_head(engine).current_version, 34)
 
     def test_scope_migration_preserves_legacy_rows_and_reports_conflicts(self) -> None:
         engine = self.make_engine()
@@ -374,7 +376,7 @@ class MigrationRunnerPostgresTests(unittest.TestCase):
             before_links = connection.execute(text("SELECT COUNT(*) FROM ean_links")).scalar_one()
 
         report = upgrade(engine)
-        self.assertEqual(report.applied_versions, tuple(range(4, 26)))
+        self.assertEqual(report.applied_versions, tuple(range(4, 35)))
         with engine.connect() as connection:
             self.assertEqual(connection.execute(text("SELECT COUNT(*) FROM source_products")).scalar_one(), before_products)
             self.assertEqual(connection.execute(text("SELECT COUNT(*) FROM ean_links")).scalar_one(), before_links)

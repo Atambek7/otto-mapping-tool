@@ -1,4 +1,7 @@
+"use client";
+
 import { AlertCircle, CircleSlash, LoaderCircle, RefreshCw, ShieldAlert } from "lucide-react";
+import { useLocaleText } from "@/features/i18n";
 
 type ApiStateProps =
   | { kind: "loading"; label?: string }
@@ -8,11 +11,12 @@ type ApiStateProps =
   | { kind: "permission-denied"; title?: string; description?: string };
 
 export function ApiState(props: ApiStateProps) {
+  const { tr } = useLocaleText();
   if (props.kind === "loading") {
     return (
       <div className="api-state" role="status" aria-live="polite">
         <LoaderCircle className="api-state-icon is-spinning" size={20} />
-        <span>{props.label ?? "Загружаем данные OttoRestart…"}</span>
+        <span>{props.label ?? tr("Загружаем данные OttoRestart…", "Loading OttoRestart data…")}</span>
       </div>
     );
   }
@@ -21,7 +25,7 @@ export function ApiState(props: ApiStateProps) {
     return (
       <div className="api-state api-state-warning" role="alert">
         <ShieldAlert className="api-state-icon" size={20} />
-        <div><strong>{props.title ?? "Нет доступа"}</strong><span>{props.description ?? "Для выбранного аккаунта нет разрешения."}</span></div>
+        <div><strong>{props.title ?? tr("Нет доступа", "Access denied")}</strong><span>{props.description ?? tr("Для выбранного аккаунта нет разрешения.", "No permission for the selected account.")}</span></div>
       </div>
     );
   }
@@ -39,8 +43,8 @@ export function ApiState(props: ApiStateProps) {
     return (
       <div className="api-state api-state-error" role="alert">
         <AlertCircle className="api-state-icon" size={20} />
-        <div><strong>{props.title ?? "Не удалось загрузить данные"}</strong><span>{props.description}</span></div>
-        {props.onRetry ? <button className="api-state-retry" onClick={props.onRetry} type="button"><RefreshCw size={14} /> Повторить</button> : null}
+        <div><strong>{props.title ?? tr("Не удалось загрузить данные", "Failed to load data")}</strong><span>{props.description}</span></div>
+        {props.onRetry ? <button className="api-state-retry" onClick={props.onRetry} type="button"><RefreshCw size={14} /> {tr("Повторить", "Retry")}</button> : null}
       </div>
     );
   }

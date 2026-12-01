@@ -6,7 +6,7 @@ import { ApiState } from "@/components/api-state";
 import { RestartApiClient } from "@/features/api/client";
 import type { RestartSettings } from "@/features/api/types";
 import { useRestartAccount } from "@/features/state/restart-account";
-import { TIMEZONE_OPTIONS, useRestartTimezone } from "@/features/state/restart-timezone";
+import { getTimezoneOptions, useRestartTimezone } from "@/features/state/restart-timezone";
 import { setAppLanguage, useTranslation } from "@/features/i18n";
 import "./demo/settings.css";
 import "./production-settings-workspace.css";
@@ -27,6 +27,9 @@ export function ProductionSettingsWorkspace() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
+  const [savingAiPreset, setSavingAiPreset] = useState<string | null>(null);
+  const [aiError, setAiError] = useState("");
+  const [aiNotice, setAiNotice] = useState("");
   const [now, setNow] = useState<Date | null>(null);
   const client = useMemo(() => new RestartApiClient(), []);
 
@@ -38,14 +41,36 @@ export function ProductionSettingsWorkspace() {
   useEffect(() => {
     if (!ready) return;
     const controller = new AbortController();
-    setLoading(true); setError(""); setSettings(null);
+    setLoading(true); setError(""); setAiError(""); setAiNotice(""); setSettings(null);
     client.getSettings(account, controller.signal).then((value) => {
       if (!controller.signal.aborted) setSettings(value);
     }).catch((cause) => {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Не удалось загрузить настройки.");
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : text("Не удалось загрузить настройки.", "Failed to load settings."));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [account, client, ready, reload]);
+
+  async function handleSelectAiModel(presetId: string) {
+    if (!settings || savingAiPreset || settings.mode !== "PRODUCTION" || !settings.ai.configured) return;
+    if (settings.ai.presetId === presetId) return;
+    setSavingAiPreset(presetId);
+    setAiError("");
+    setAiNotice("");
+    try {
+      const updatedAi = await client.updateAiModel(account, presetId);
+      setSettings((current) => (current ? { ...current, ai: updatedAi } : current));
+      setAiNotice(
+        text(
+          `Активная модель для ${account}: ${updatedAi.model ?? presetId}${updatedAi.reasoningEffort ? ` (${updatedAi.reasoningEffort})` : ""}.`,
+          `Active model for ${account}: ${updatedAi.model ?? presetId}${updatedAi.reasoningEffort ? ` (${updatedAi.reasoningEffort})` : ""}.`,
+        ),
+      );
+    } catch (cause) {
+      setAiError(cause instanceof Error ? cause.message : text("Не удалось сохранить модель ИИ.", "Failed to save AI model."));
+    } finally {
+      setSavingAiPreset(null);
+    }
+  }
 
   const configured = (value: boolean) => value ? text("Настроено", "Configured") : text("Не настроено", "Not configured");
   const enabled = (value: boolean) => value ? text("Включено", "Enabled") : text("Выключено", "Disabled");
@@ -62,7 +87,7 @@ export function ProductionSettingsWorkspace() {
       </button>)}</div>
     </SettingsCard>
     <SettingsCard icon={<Clock size={18} />} title={text("Часовой пояс", "Timezone")} description={text("Для времени событий и истории операций", "For event and operation history timestamps")}>
-      <label className="production-settings-field">{text("Отображать время в", "Display time in")}<select value={timezone} onChange={(event) => setTimezone(event.target.value)}>{TIMEZONE_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.name} · {option.offsetName}</option>)}</select></label>
+      <label className="production-settings-field">{text("Отображать время в", "Display time in")}<select value={timezone} onChange={(event) => setTimezone(event.target.value)}>{getTimezoneOptions(en).map((option) => <option key={option.id} value={option.id}>{option.name} · {option.offsetName}</option>)}</select></label>
       <p className="production-settings-note">{now ? new Intl.DateTimeFormat(en ? "en-GB" : "ru-RU", { dateStyle: "long", timeStyle: "medium", timeZone: resolvedTimezone }).format(now) : "—"} · {resolvedTimezone}</p>
     </SettingsCard>
     <SettingsCard icon={<User size={18} />} title={text("Аккаунт и доступ", "Account & access")} description={text("Выбранный аккаунт применяется ко всем действиям OttoRestart", "The selected account applies to all OttoRestart actions")}>
@@ -76,8 +101,50 @@ export function ProductionSettingsWorkspace() {
         <dl className="production-settings-values"><div><dt>OTTO {account}</dt><dd>{configured(settings.otto.configured)} · {text("чтение", "reads")}: {enabled(settings.otto.readEnabled)}</dd></div><div><dt>Aftercool</dt><dd>{configured(settings.aftercool.configured)} · {text("чтение", "reads")}: {enabled(settings.aftercool.readEnabled)}</dd></div></dl>
       </SettingsCard>
       <SettingsCard icon={<Sparkles size={18} />} title={text("Искусственный интеллект", "Artificial intelligence")} description={text("Названия, категории и характеристики по фото", "Titles, categories and image attribute suggestions")}>
-        <div className="production-settings-status"><span className={`otto-status-badge ${settings.ai.available ? "badge-active" : "badge-warning"}`}>{settings.ai.available ? text("Готов к использованию", "Ready to use") : configured(settings.ai.configured)}</span><span>{text("Модель", "Model")}: <strong>{settings.ai.model || "—"}</strong></span></div>
-        <p className="production-settings-note">{text("Запрос выполняется при нажатии AI-кнопки. Предложения можно проверить перед сохранением. API-ключ хранится на сервере.", "Requests run when you click an AI action. Review proposals before saving. The API key is stored on the server.")}</p>
+        <div className="production-settings-status"><span className={`otto-status-badge ${settings.ai.available ? "badge-active" : "badge-warning"}`}>{settings.ai.available ? text("Готов к использованию", "Ready to use") : configured(settings.ai.configured)}</span><span>{text("Модель", "Model")}: <strong>{settings.ai.model || "—"}{settings.ai.reasoningEffort ? ` (${settings.ai.reasoningEffort})` : ""}</strong></span></div>
+        {(settings.ai.availableModels ?? []).length > 0 ? (
+          <div className="production-settings-ai-section">
+            <div className="production-settings-ai-label">
+              {text(`Модель ИИ для аккаунта ${account}`, `AI model for account ${account}`)}
+            </div>
+            <div className="otto-lang-grid" role="radiogroup" aria-label={text("Модель ИИ", "AI model")}>
+              {(settings.ai.availableModels ?? []).map((option) => {
+                const selected = settings.ai.presetId === option.id || (
+                  !settings.ai.presetId
+                  && settings.ai.model === option.model
+                  && (settings.ai.reasoningEffort ?? null) === (option.reasoningEffort ?? null)
+                );
+                const busy = savingAiPreset === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`otto-lang-option ${selected ? "lang-selected" : ""}`}
+                    disabled={Boolean(savingAiPreset) || settings.mode !== "PRODUCTION" || !settings.ai.configured}
+                    onClick={() => void handleSelectAiModel(option.id)}
+                  >
+                    <span className="otto-lang-content">
+                      <span className="otto-lang-flag">{option.reasoningEffort ? "6M" : "4o"}</span>
+                      <span className="otto-lang-label-wrap">
+                        <span className="otto-lang-name">
+                          {option.label}
+                          {option.reasoningEffort ? <span className="otto-lang-pill">{option.reasoningEffort}</span> : null}
+                        </span>
+                        <span className="production-settings-ai-desc">{option.description}</span>
+                      </span>
+                    </span>
+                    <span className="otto-lang-radio">{busy ? <RefreshCw size={13} className="spin" /> : <Check size={13} />}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+        {aiNotice ? <p className="production-settings-ai-feedback is-ok" role="status">{aiNotice}</p> : null}
+        {aiError ? <p className="production-settings-ai-feedback is-error" role="alert">{aiError}</p> : null}
+        <p className="production-settings-note">{text("Запрос выполняется при нажатии AI-кнопки и в фоне при подготовке Drip Feed. Изменение модели сохраняется в БД без перезапуска. API-ключ хранится на сервере.", "Requests run on AI actions and Drip Feed preparation. Model selection persists in DB without restart. The API key is stored on the server.")}</p>
       </SettingsCard>
       <SettingsCard icon={<Settings2 size={18} />} title={text("Правила Restart", "Restart rules")} description={`${text("Действующие параметры для", "Current parameters for")} ${account}`}>
         <dl className="production-settings-values">

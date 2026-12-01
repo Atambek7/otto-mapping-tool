@@ -19,7 +19,7 @@ class DripScheduleInput(DripContract):
     start_date: date = Field(alias="startDate")
     daily_time: time = Field(alias="dailyTime")
     timezone_name: str = Field(min_length=1, max_length=100, alias="timezone")
-    total_days: int = Field(ge=1, le=30, alias="totalDays")
+    total_days: int = Field(ge=1, le=90, alias="totalDays")
 
 
 class DripBatchActionInput(DripContract):
@@ -184,7 +184,7 @@ class DripPlanRequestInput(DripContract):
     start_date: date = Field(alias="startDate")
     daily_time: time = Field(alias="dailyTime")
     timezone_name: str = Field(default="Europe/Berlin", alias="timezone")
-    total_days: int = Field(alias="totalDays", ge=1, le=30)
+    total_days: int = Field(alias="totalDays", ge=1, le=90)
     preview_hash: str | None = Field(default=None, alias="previewHash", pattern=r"^[a-f0-9]{64}$")
 
 

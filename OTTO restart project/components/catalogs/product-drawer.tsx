@@ -26,7 +26,7 @@ import {
 import { ImageHoverPreview, type HoverImagePreviewState } from "./image-hover-preview";
 import { AttributeCombobox } from "./attribute-combobox";
 import { CategoryAutocomplete } from "./category-autocomplete";
-import { useTranslation } from "@/features/i18n";
+import { useLocaleText, useTranslation } from "@/features/i18n";
 import { readProductDraft, removeProductDraftIfUnchanged, type ProductDraft } from "@/features/catalogs/product-drafts";
 import { RestartApiClient, RestartApiError } from "@/features/api/client";
 import { toCatalogProductItem } from "@/features/catalogs/use-catalog-products";
@@ -58,93 +58,95 @@ interface AttrDefinition {
   multiValue?: boolean;
 }
 
-const STANDARD_FURNITURE_SCHEMA: AttrDefinition[] = [
-  {
-    name: "Marke",
-    label: "Marke (Бренд)",
-    required: true,
-    placeholder: "z.B. OTTO Restart Selection",
-  },
-  {
-    name: "Farbe",
-    label: "Farbe (Цвет)",
-    required: true,
-    options: ["Schwarz", "Weiß", "Eiche", "Braun", "Grau", "Natur", "Anthrazit", "Beige"],
-    placeholder: "Выберите цвет...",
-  },
-  {
-    name: "Material",
-    label: "Material (Материал)",
-    required: true,
-    options: ["Massivholz", "MDF", "Metall", "Glas", "Eiche massiv", "Spanplatte", "Samt", "Leder"],
-    placeholder: "Выберите материал...",
-  },
-  {
-    name: "Breite",
-    label: "Breite (Ширина)",
-    unit: "cm",
-    type: "number",
-    required: true,
-    placeholder: "z.B. 120",
-  },
-  {
-    name: "Höhe",
-    label: "Höhe (Высота)",
-    unit: "cm",
-    type: "number",
-    required: true,
-    placeholder: "z.B. 75",
-  },
-  {
-    name: "Tiefe",
-    label: "Tiefe (Глубина)",
-    unit: "cm",
-    type: "number",
-    required: true,
-    placeholder: "z.B. 80",
-  },
-  {
-    name: "Lieferzustand",
-    label: "Lieferzustand (Состояние поставки)",
-    required: false,
-    options: ["Zerlegt", "Teilmontiert", "Montiert"],
-    placeholder: "z.B. Zerlegt",
-  },
-  {
-    name: "Holzart",
-    label: "Holzart (Порода дерева)",
-    required: false,
-    options: ["Eiche", "Kiefer", "Buche", "Akazie", "Nussbaum"],
-    placeholder: "z.B. Wildeiche",
-  },
-  {
-    name: "Oberflächenbehandlung",
-    label: "Oberflächenbehandlung (Обработка)",
-    required: false,
-    options: ["Geölt", "Lackiert", "Gewachst", "Pulverbeschichtet"],
-    placeholder: "z.B. Natur geölt",
-  },
-  {
-    name: "Form",
-    label: "Form (Форма)",
-    required: false,
-    options: ["Rechteckig", "Rund", "Quadratisch", "Oval"],
-    placeholder: "z.B. Rechteckig",
-  },
-  {
-    name: "Stil",
-    label: "Stil (Стиль)",
-    required: false,
-    options: ["Modern", "Skandi", "Industrial", "Landhaus", "Klassisch"],
-    placeholder: "z.B. Skandi",
-  },
-  {
-    name: "Pflegehinweise",
-    label: "Pflegehinweise (Инструкция по уходу)",
-    required: false,
-    placeholder: "z.B. Mit feuchtem Tuch abwischen",
-  },
-];
+function getStandardFurnitureSchema(isEn: boolean): AttrDefinition[] {
+  return [
+    {
+      name: "Marke",
+      label: isEn ? "Marke (Brand)" : "Marke (Бренд)",
+      required: true,
+      placeholder: "z.B. OTTO Restart Selection",
+    },
+    {
+      name: "Farbe",
+      label: isEn ? "Farbe (Color)" : "Farbe (Цвет)",
+      required: true,
+      options: ["Schwarz", "Weiß", "Eiche", "Braun", "Grau", "Natur", "Anthrazit", "Beige"],
+      placeholder: isEn ? "Select color..." : "Выберите цвет...",
+    },
+    {
+      name: "Material",
+      label: isEn ? "Material" : "Material (Материал)",
+      required: true,
+      options: ["Massivholz", "MDF", "Metall", "Glas", "Eiche massiv", "Spanplatte", "Samt", "Leder"],
+      placeholder: isEn ? "Select material..." : "Выберите материал...",
+    },
+    {
+      name: "Breite",
+      label: isEn ? "Breite (Width)" : "Breite (Ширина)",
+      unit: "cm",
+      type: "number",
+      required: true,
+      placeholder: "z.B. 120",
+    },
+    {
+      name: "Höhe",
+      label: isEn ? "Höhe (Height)" : "Höhe (Высота)",
+      unit: "cm",
+      type: "number",
+      required: true,
+      placeholder: "z.B. 75",
+    },
+    {
+      name: "Tiefe",
+      label: isEn ? "Tiefe (Depth)" : "Tiefe (Глубина)",
+      unit: "cm",
+      type: "number",
+      required: true,
+      placeholder: "z.B. 80",
+    },
+    {
+      name: "Lieferzustand",
+      label: isEn ? "Lieferzustand (Delivery condition)" : "Lieferzustand (Состояние поставки)",
+      required: false,
+      options: ["Zerlegt", "Teilmontiert", "Montiert"],
+      placeholder: "z.B. Zerlegt",
+    },
+    {
+      name: "Holzart",
+      label: isEn ? "Holzart (Wood type)" : "Holzart (Порода дерева)",
+      required: false,
+      options: ["Eiche", "Kiefer", "Buche", "Akazie", "Nussbaum"],
+      placeholder: "z.B. Wildeiche",
+    },
+    {
+      name: "Oberflächenbehandlung",
+      label: isEn ? "Oberflächenbehandlung (Surface finish)" : "Oberflächenbehandlung (Обработка)",
+      required: false,
+      options: ["Geölt", "Lackiert", "Gewachst", "Pulverbeschichtet"],
+      placeholder: "z.B. Natur geölt",
+    },
+    {
+      name: "Form",
+      label: isEn ? "Form (Shape)" : "Form (Форма)",
+      required: false,
+      options: ["Rechteckig", "Rund", "Quadratisch", "Oval"],
+      placeholder: "z.B. Rechteckig",
+    },
+    {
+      name: "Stil",
+      label: isEn ? "Stil (Style)" : "Stil (Стиль)",
+      required: false,
+      options: ["Modern", "Skandi", "Industrial", "Landhaus", "Klassisch"],
+      placeholder: "z.B. Skandi",
+    },
+    {
+      name: "Pflegehinweise",
+      label: isEn ? "Pflegehinweise (Care instructions)" : "Pflegehinweise (Инструкция по уходу)",
+      required: false,
+      placeholder: "z.B. Mit feuchtem Tuch abwischen",
+    },
+  ];
+}
 
 export function ProductDrawer({
   product,
@@ -156,6 +158,7 @@ export function ProductDrawer({
   onAiAttributes,
 }: ProductDrawerProps) {
   const { t } = useTranslation();
+  const { tr, locale, isEn } = useLocaleText();
   const [isMounted, setIsMounted] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
   const [title, setTitle] = useState("");
@@ -194,21 +197,26 @@ export function ProductDrawer({
 
   // Dynamic OTTO Category Schema Loading & Caching (OttoFlow parity)
   const schemaCacheRef = useRef<Map<string, AttrDefinition[]>>(new Map());
-  const [schema, setSchema] = useState<AttrDefinition[]>(() => (demoMode ? STANDARD_FURNITURE_SCHEMA : []));
+  const [schema, setSchema] = useState<AttrDefinition[]>(() => (demoMode ? getStandardFurnitureSchema(isEn) : []));
   const [loadingSchema, setLoadingSchema] = useState(false);
   const [schemaError, setSchemaError] = useState("");
 
   const closeTimerRef = useRef<NodeJS.Timeout | null>(null);
   const isClosingRef = useRef(false);
   const aiAbortRef = useRef<AbortController | null>(null);
+  const productRef = useRef<CatalogProductItem | null>(product);
+  productRef.current = product;
+  const activeProductId = product?.id ?? null;
+  const activeProductAccount = product?.account ?? null;
 
-  // Initialize state when product changes
+  // Initialize state only when the opened product identity or explicit reload changes
   useEffect(() => {
-    if (product) {
+    const currentProduct = productRef.current;
+    if (currentProduct && activeProductId && activeProductAccount) {
       attributeAiAbortRef.current?.abort();
       attributeAiRequestRef.current += 1;
-      activeProductIdRef.current = product.id;
-      categoryRef.current = product.category ?? "";
+      activeProductIdRef.current = currentProduct.id;
+      categoryRef.current = currentProduct.category ?? "";
       const controller = new AbortController();
       setDraftError("");
       setSaveNotice("");
@@ -221,17 +229,17 @@ export function ProductDrawer({
       let draft: ProductDraft | null = null;
       if (!demoMode) {
         try {
-          draft = readProductDraft(window.localStorage, product.account, product.id);
+          draft = readProductDraft(window.localStorage, currentProduct.account, currentProduct.id);
         } catch {
-          setDraftError("Не удалось открыть черновик в браузере. Проверьте доступ к хранилищу браузера.");
+          setDraftError(tr("Не удалось открыть черновик в браузере. Проверьте доступ к хранилищу браузера.", "Failed to open local draft in browser. Check browser storage access."));
         }
       }
       setLocalDraft(draft);
-      setTitle(product.title);
-      setTitleDraft(product.title);
+      setTitle(currentProduct.title);
+      setTitleDraft(currentProduct.title);
       setIsEditingTitle(false);
       setSelectedThumbUrl("");
-      setCategory(product.category ?? "");
+      setCategory(currentProduct.category ?? "");
       isUserCategoryChangeRef.current = false;
       setCategoryPreserveNotice(null);
 
@@ -239,12 +247,12 @@ export function ProductDrawer({
       const initialAttrs: Record<string, string> = {};
       const aiAttrs = new Set<string>();
 
-      const sourceAttributes = product.attributes;
+      const sourceAttributes = currentProduct.attributes;
       if (sourceAttributes) {
         for (const [k, v] of Object.entries(sourceAttributes)) {
           if (v !== undefined && v !== null && String(v).trim()) {
             initialAttrs[k] = String(v);
-            if (product.hasAiAttributes) {
+            if (currentProduct.hasAiAttributes) {
               aiAttrs.add(k);
             }
           }
@@ -255,20 +263,50 @@ export function ProductDrawer({
       attributesRef.current = initialAttrs;
       setAiFilledAttrs(aiAttrs);
       if (!demoMode) {
-        void api.getProductEdit(product.id, product.account, controller.signal).then(({ edit }) => {
+        void Promise.all([
+          api.getProductEdit(currentProduct.id, currentProduct.account, controller.signal),
+          api.getProduct(currentProduct.id, currentProduct.account, controller.signal).catch(() => null),
+        ]).then(([{ edit }, fullProduct]) => {
           if (controller.signal.aborted) return;
+          const hydratedSource = fullProduct ? toCatalogProductItem({ ...fullProduct, savedEdit: null }) : null;
+          if (hydratedSource) {
+            setLatestSource(hydratedSource);
+          }
           if (edit) {
             setTitle(edit.title);
             setTitleDraft(edit.title);
             setCategory(edit.category);
-            setAttributes(edit.attributes);
-            attributesRef.current = edit.attributes;
+            const editAttrs: Record<string, string> = { ...(edit.attributes ?? {}) };
+            const hasAnyEditBullet = [1, 2, 3, 4, 5].some((idx) => {
+              const val = editAttrs[`Bullet Point ${idx}`];
+              return val !== undefined && val !== null && String(val).trim().length > 0;
+            });
+            if (!hasAnyEditBullet && hydratedSource?.attributes) {
+              for (let idx = 1; idx <= 5; idx += 1) {
+                const slot = `Bullet Point ${idx}`;
+                const sourceVal = hydratedSource.attributes[slot];
+                if (sourceVal !== undefined && sourceVal !== null && String(sourceVal).trim()) {
+                  editAttrs[slot] = String(sourceVal).trim();
+                }
+              }
+            }
+            setAttributes(editAttrs);
+            attributesRef.current = editAttrs;
             setAiFilledAttrs(new Set());
             setServerVersion(edit.version);
+          } else if (hydratedSource) {
+            const hydratedAttrs: Record<string, string> = {};
+            for (const [k, v] of Object.entries(hydratedSource.attributes ?? {})) {
+              if (v !== undefined && v !== null && String(v).trim()) {
+                hydratedAttrs[k] = String(v);
+              }
+            }
+            setAttributes(hydratedAttrs);
+            attributesRef.current = hydratedAttrs;
           }
           setServerLoaded(true);
         }).catch((error: unknown) => {
-          if (!controller.signal.aborted) setDraftError(`Не удалось загрузить сохранённые изменения: ${error instanceof Error ? error.message : String(error)}`);
+          if (!controller.signal.aborted) setDraftError(tr(`Не удалось загрузить сохранённые изменения: ${error instanceof Error ? error.message : String(error)}`, `Failed to load saved edits: ${error instanceof Error ? error.message : String(error)}`));
         }).finally(() => {
           if (!controller.signal.aborted) setServerLoading(false);
         });
@@ -284,7 +322,19 @@ export function ProductDrawer({
       setIsClosing(false);
       setIsMounted(false);
     }
-  }, [product, demoMode, api, reloadEdit]);
+  }, [activeProductId, activeProductAccount, demoMode, api, reloadEdit]);
+
+  // Keep open drawer thumbnail in sync after Portal Media update without resetting form state
+  useEffect(() => {
+    if (!product?.imageUrl) return;
+    setLatestSource((prev) => {
+      if (!prev || prev.id !== product.id || prev.imageUrl === product.imageUrl) return prev;
+      const nextGallery = prev.galleryUrls?.includes(product.imageUrl!)
+        ? prev.galleryUrls
+        : [product.imageUrl!, ...(prev.galleryUrls ?? [])];
+      return { ...prev, imageUrl: product.imageUrl, galleryUrls: nextGallery };
+    });
+  }, [product?.id, product?.imageUrl]);
 
   useEffect(() => {
     if (categoryRef.current === category) return;
@@ -349,7 +399,7 @@ export function ProductDrawer({
   // Dynamic OTTO Category Schema Loading & Caching (with strict schema filtering on category change)
   useEffect(() => {
     if (!product || !category) {
-      setSchema(demoMode ? STANDARD_FURNITURE_SCHEMA : []);
+      setSchema(demoMode ? getStandardFurnitureSchema(isEn) : []);
       setSchemaError("");
       return;
     }
@@ -394,11 +444,26 @@ export function ProductDrawer({
             setAttributes({ ...surviving });
 
             if (preservedCount > 0 && discardedCount > 0) {
-              setCategoryPreserveNotice(`Категория обновлена: ${preservedCount} совместимых атрибутов сохранены; ${discardedCount} неприменимых атрибутов удалены.`);
+              setCategoryPreserveNotice(
+                tr(
+                  `Категория обновлена: ${preservedCount} совместимых атрибутов сохранены; ${discardedCount} неприменимых атрибутов удалены.`,
+                  `Category updated: ${preservedCount} compatible attributes kept; ${discardedCount} incompatible attributes removed.`,
+                ),
+              );
             } else if (preservedCount > 0) {
-              setCategoryPreserveNotice(`Категория обновлена: все ${preservedCount} совместимых атрибутов сохранены.`);
+              setCategoryPreserveNotice(
+                tr(
+                  `Категория обновлена: все ${preservedCount} совместимых атрибутов сохранены.`,
+                  `Category updated: all ${preservedCount} compatible attributes kept.`,
+                ),
+              );
             } else if (discardedCount > 0) {
-              setCategoryPreserveNotice(`Категория обновлена: ${discardedCount} атрибутов от предыдущей категории не применимы к новой схеме и удалены.`);
+              setCategoryPreserveNotice(
+                tr(
+                  `Категория обновлена: ${discardedCount} атрибутов от предыдущей категории не применимы к новой схеме и удалены.`,
+                  `Category updated: ${discardedCount} attributes from the previous category do not apply to the new schema and were removed.`,
+                ),
+              );
             }
           }
         }
@@ -438,10 +503,10 @@ export function ProductDrawer({
 
       if (!isCancelled) {
         if (demoMode) {
-          applyLoadedSchema(STANDARD_FURNITURE_SCHEMA);
+          applyLoadedSchema(getStandardFurnitureSchema(isEn));
         } else {
           isUserCategoryChangeRef.current = false;
-          setSchemaError("Не удалось загрузить характеристики категории. Все текущие значения сохранены в форме; попробуйте открыть карточку снова.");
+          setSchemaError(tr("Не удалось загрузить характеристики категории. Все текущие значения сохранены в форме; попробуйте открыть карточку снова.", "Failed to load category attributes. All current values are kept in the form; try reopening this product."));
         }
       }
     };
@@ -472,9 +537,9 @@ export function ProductDrawer({
       try {
         const suggestion = await api.suggestCategory(product.id, product.account);
         handleCategoryChange(suggestion.categoryId, suggestion.category);
-        setSaveNotice(`Предложение категории ИИ: ${suggestion.category}. Проверьте и сохраните вручную.`);
+        setSaveNotice(tr(`Предложение категории ИИ: ${suggestion.category}. Проверьте и сохраните вручную.`, `AI category suggestion: ${suggestion.category}. Review and save manually.`));
       } catch (error) {
-        setDraftError(`ИИ не смог предложить категорию: ${error instanceof Error ? error.message : String(error)}`);
+        setDraftError(tr(`ИИ не смог предложить категорию: ${error instanceof Error ? error.message : String(error)}`, `AI failed to suggest a category: ${error instanceof Error ? error.message : String(error)}`));
       }
       return;
     }
@@ -553,11 +618,14 @@ export function ProductDrawer({
         setAttributes(next);
         setAiFilledAttrs(nextAi);
         setSaveNotice(appliedCount
-          ? `ИИ предложил ${appliedCount} значения только для пустых полей. Проверьте их; карточка не сохранена и не утверждена.`
-          : "Подходящих пустых полей не найдено. Заполненные значения не изменены.");
+          ? tr(
+            `ИИ предложил ${appliedCount} значения только для пустых полей. Проверьте их; карточка не сохранена и не утверждена.`,
+            `AI suggested ${appliedCount} values for empty fields only. Review them; the product is not saved or approved yet.`,
+          )
+          : tr("Подходящих пустых полей не найдено. Заполненные значения не изменены.", "No matching empty fields found. Existing values were left unchanged."));
       } catch (error) {
         if (!controller.signal.aborted && attributeAiRequestRef.current === requestId) {
-          setDraftError(`Не удалось получить ИИ-характеристики: ${error instanceof Error ? error.message : String(error)}`);
+          setDraftError(tr(`Не удалось получить ИИ-характеристики: ${error instanceof Error ? error.message : String(error)}`, `Failed to get AI attributes: ${error instanceof Error ? error.message : String(error)}`));
         }
       } finally {
         if (attributeAiAbortRef.current === controller) attributeAiAbortRef.current = null;
@@ -634,7 +702,7 @@ export function ProductDrawer({
 
       const optimized = safelyCompactSourceTitle(current);
       if (!optimized) {
-        setDraftError("Не удалось безопасно сократить исходное название без потери идентификаторов. Отредактируйте его вручную.");
+        setDraftError(tr("Не удалось безопасно сократить исходное название без потери идентификаторов. Отредактируйте его вручную.", "Could not safely shorten the source title without dropping identifiers. Please edit it manually."));
         setIsGeneratingAiTitle(false);
         return;
       }
@@ -653,13 +721,16 @@ export function ProductDrawer({
     const controller = new AbortController();
     aiAbortRef.current = controller;
     try {
-      const result = await api.suggestTitle(product.account, sourceTitle, controller.signal);
+      const result = await api.suggestTitle(product.account, sourceTitle, controller.signal, {
+        candidateEpisodeId: product.id,
+        category: category || product.category || undefined,
+      });
       if (controller.signal.aborted) return;
       setTitleDraft(result.title);
       setIsEditingTitle(true);
-      setSaveNotice("Предложение ИИ не сохранено. Проверьте название и сохраните изменения.");
+      setSaveNotice(tr("Предложение ИИ не сохранено. Проверьте название и сохраните изменения.", "AI suggestion is not saved yet. Review the title and save your changes."));
     } catch (error) {
-      if (!controller.signal.aborted) setDraftError(`Не удалось получить предложение ИИ: ${error instanceof Error ? error.message : String(error)}`);
+      if (!controller.signal.aborted) setDraftError(tr(`Не удалось получить предложение ИИ: ${error instanceof Error ? error.message : String(error)}`, `Failed to get AI title suggestion: ${error instanceof Error ? error.message : String(error)}`));
     } finally {
       if (aiAbortRef.current === controller) aiAbortRef.current = null;
       setIsGeneratingAiTitle(false);
@@ -672,7 +743,7 @@ export function ProductDrawer({
       if (!serverLoaded || serverLoading || saving) return;
       const finalTitle = (isEditingTitle ? titleDraft : title).trim();
       if (!finalTitle) {
-        setDraftError("Введите название товара перед сохранением.");
+        setDraftError(tr("Введите название товара перед сохранением.", "Enter a product title before saving."));
         return;
       }
       setSaving(true);
@@ -696,18 +767,24 @@ export function ProductDrawer({
         if (importedDraft) {
           try {
             if (removeProductDraftIfUnchanged(window.localStorage, product.account, product.id, importedDraft)) setLocalDraft(null);
-            else localNotice = " Локальный черновик изменился и сохранён в браузере.";
+            else localNotice = tr(" Локальный черновик изменился и сохранён в браузере.", " Local draft changed and remains saved in browser storage.");
           } catch {
-            localNotice = " Локальную копию удалить не удалось; она осталась в браузере.";
+            localNotice = tr(" Локальную копию удалить не удалось; она осталась в браузере.", " Failed to remove local draft; it remains in browser storage.");
           }
           setImportedDraft(null);
         }
-        setSaveNotice(`Изменения сохранены на сервере.${localNotice}`);
+        setSaveNotice(`${tr("Изменения сохранены на сервере.", "Changes saved on the server.")}${localNotice}`);
       } catch (error) {
         const conflict = error instanceof RestartApiError && error.code === "VERSION_CONFLICT";
         setServerConflict(conflict);
         const locked = error instanceof RestartApiError && (error.code === "OPERATION_NOT_EDITABLE" || error.code === "OPERATION_QUEUED");
-        setDraftError(conflict ? "Карточка уже изменена другим пользователем. Обновите данные с сервера; текущие несохранённые правки будут заменены." : locked ? "Карточка находится в очереди или уже отправлена; сохранение изменений заблокировано." : `Не удалось сохранить изменения: ${error instanceof Error ? error.message : String(error)}`);
+        setDraftError(
+          conflict
+            ? tr("Карточка уже изменена другим пользователем. Обновите данные с сервера; текущие несохранённые правки будут заменены.", "This product was modified elsewhere. Refresh from server; unsaved edits will be replaced.")
+            : locked
+              ? tr("Карточка находится в очереди или уже отправлена; сохранение изменений заблокировано.", "This product is queued or already submitted; saving edits is locked.")
+              : tr(`Не удалось сохранить изменения: ${error instanceof Error ? error.message : String(error)}`, `Failed to save changes: ${error instanceof Error ? error.message : String(error)}`),
+        );
       } finally {
         setSaving(false);
       }
@@ -737,31 +814,44 @@ export function ProductDrawer({
       await onSyncProduct(product.id);
       if (!demoMode) {
         const refreshed = await api.getProduct(product.id, product.account);
+        if (refreshed.savedEdit && typeof refreshed.savedEdit.version === "number") {
+          setServerVersion(refreshed.savedEdit.version);
+        }
         const source = toCatalogProductItem({ ...refreshed, savedEdit: null });
         setLatestSource(source);
         const priceReviewMessage = source.priceReviewReason === "AFTERCOOL_START_PRICE_UNVERIFIED"
-          ? "Целевая цена не рассчитана: нужен подтверждённый Aftercool Startpreis."
+          ? tr("Целевая цена не рассчитана: нужен подтверждённый Aftercool Startpreis.", "Target price not calculated: confirmed Aftercool Startpreis is required.")
           : source.priceReviewReason === "AFTERCOOL_IDENTITY_MISMATCH"
-            ? "Целевая цена не рассчитана: Aftercool не подтвердил ту же карточку и фабрику."
+            ? tr("Целевая цена не рассчитана: Aftercool не подтвердил ту же карточку и фабрику.", "Target price not calculated: Aftercool did not confirm the same listing and factory.")
             : source.targetPriceStatus === "PRICE_REVIEW_REQUIRED"
-              ? "Целевая цена не рассчитана: не хватает подтверждённых источников."
+              ? tr("Целевая цена не рассчитана: не хватает подтверждённых источников.", "Target price not calculated: missing confirmed price sources.")
               : null;
         if (!category || category === source.category) {
-          const merged = { ...source.attributes, ...attributesRef.current } as Record<string, string>;
+          const merged: Record<string, string> = {};
+          for (const [k, v] of Object.entries(source.attributes ?? {})) {
+            if (v !== undefined && v !== null && String(v).trim()) {
+              merged[k] = String(v);
+            }
+          }
+          for (const [k, v] of Object.entries(attributesRef.current)) {
+            if (v !== undefined && v !== null && String(v).trim()) {
+              merged[k] = String(v);
+            }
+          }
           attributesRef.current = merged;
           setAttributes(merged);
           if (!category && source.category) setCategory(source.category);
           setSaveNotice(priceReviewMessage
-            ? `Источник OTTO обновлён. ${priceReviewMessage} Товар остаётся неготовым.`
-            : "Источник обновлён. Отсутствующие характеристики добавлены в форму; сохраните нужные изменения.");
+            ? tr(`Источник OTTO обновлён. ${priceReviewMessage} Товар остаётся неготовым.`, `OTTO source synced. ${priceReviewMessage} Product remains unready.`)
+            : tr("Источник обновлён. Отсутствующие характеристики добавлены в форму; сохраните нужные изменения.", "Source synced. Missing attributes added to form; save changes when ready."));
         } else {
           setSaveNotice(priceReviewMessage
-            ? `Источник OTTO обновлён. ${priceReviewMessage} Категория и характеристики формы не заменены.`
-            : "Источник обновлён. Категория в форме отличается от OTTO, поэтому характеристики не заменены.");
+            ? tr(`Источник OTTO обновлён. ${priceReviewMessage} Категория и характеристики формы не заменены.`, `OTTO source synced. ${priceReviewMessage} Form category and attributes were kept.`)
+            : tr("Источник обновлён. Категория в форме отличается от OTTO, поэтому характеристики не заменены.", "Source synced. Form category differs from OTTO, so attributes were not replaced."));
         }
       }
     } catch (error) {
-      setDraftError(`Синхронизация не завершена: ${error instanceof Error ? error.message : String(error)}`);
+      setDraftError(tr(`Синхронизация не завершена: ${error instanceof Error ? error.message : String(error)}`, `Sync failed: ${error instanceof Error ? error.message : String(error)}`));
     } finally {
       setSyncing(false);
     }
@@ -933,8 +1023,8 @@ export function ProductDrawer({
                 return {
                   url,
                   name: title,
-                  oldPrice: sourcePriceAvailable ? formatPriceEur(priceProduct.oldStandardPriceCents) : "Цена не подтверждена",
-                  restartPrice: targetPriceAvailable && restartPriceCents !== undefined ? formatPriceEur(restartPriceCents) : "Целевая цена не подтверждена",
+                  oldPrice: sourcePriceAvailable ? formatPriceEur(priceProduct.oldStandardPriceCents) : tr("Цена не подтверждена", "Price not confirmed"),
+                  restartPrice: targetPriceAvailable && restartPriceCents !== undefined ? formatPriceEur(restartPriceCents) : tr("Целевая цена не подтверждена", "Target price not confirmed"),
                   ean: product.ean,
                   category,
                   rect: {
@@ -948,209 +1038,218 @@ export function ProductDrawer({
               };
               return (
                 <>
-            <div className="drawer-summary-flex">
-              {/* Product Thumbnail with Zoom Hover preview */}
-              <div
-                className="drawer-thumb-box"
-                onMouseEnter={(e) => {
-                  if (!activeThumbUrl) return;
-                  setImgPreview(buildHoverPreview(activeThumbUrl, e.currentTarget));
-                }}
-                onMouseLeave={() => setImgPreview(null)}
-                title={t("drawer.imageHoverTooltip")}
-              >
-                {activeThumbUrl ? (
-                  <img
-                    src={activeThumbUrl}
-                    alt={title}
-                    className="drawer-thumb-img"
-                  />
-                ) : (
-                  <span className="drawer-thumb-empty">—</span>
-                )}
-              </div>
-
-              {/* Product Title & Identifiers */}
-              <div className="drawer-summary-details">
-                {/* Meta pills row */}
-                <div className="drawer-badges-row">
-                  <span className="drawer-ean-tag" title={t("drawer.copyEan")}>
-                    <span>{product.ean}</span>
-                    <button
-                      type="button"
-                      className="drawer-inline-copy-btn"
-                      onClick={handleCopyEan}
-                      title={t("drawer.copyEan")}
-                    >
-                      {copiedEan ? (
-                        <Check size={11} style={{ color: "#22c55e" }} />
-                      ) : (
-                        <Copy size={11} />
-                      )}
-                    </button>
-                  </span>
-
-                  {/* Character limit pill */}
-                  <span
-                    className={`drawer-char-pill ${product.titleOrigin === "SOURCE" ? "pill-source" : isTitleExceeded ? "pill-exceeded" : "pill-valid"}`}
-                    title={
-                      product.titleOrigin === "SOURCE"
-                        ? `Исходное название: ${titleLength} символов. Оно не изменяется; внутренняя проверка применяется к отдельной целевой версии.`
-                        : isTitleExceeded
-                        ? t("drawer.titleLengthExceeded", { len: titleLength })
-                        : `(${titleLength}/70)`
-                    }
-                  >
-                    {isTitleExceeded && product.titleOrigin !== "SOURCE" && (
-                      <AlertTriangle size={11} className="pill-warn-icon" />
-                    )}
-                    {product.titleOrigin === "SOURCE" ? `${titleLength} исх.` : `(${titleLength}/70)`}
-                  </span>
-
-                  {/* Sync status badge */}
-                  {(product.isSyncedWithOtto || latestSource) ? (
-                    <span className="drawer-sync-badge badge-synced">
-                      <Check size={10} /> {t("drawer.syncOtto")}
-                    </span>
-                  ) : product.hasAiAttributes ? (
-                    <span className="drawer-sync-badge badge-ai">
-                      <Sparkles size={10} /> {t("drawer.autoAi")}
-                    </span>
-                  ) : (
-                    <span className="drawer-sync-badge badge-pending">
-                      {t("drawer.needsFilling")}
-                    </span>
-                  )}
-                </div>
-
-                {/* Editable Title Section */}
-                {isEditingTitle ? (
-                  <div className="drawer-title-edit-box">
-                    <textarea
-                      disabled={saving || syncing || isGeneratingAiTitle}
-                      value={titleDraft}
-                      onChange={(e) => setTitleDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSaveTitle();
-                        } else if (e.key === "Escape") {
-                          e.preventDefault();
-                          setIsEditingTitle(false);
-                          setTitleDraft(title);
-                        }
+                  <div className="drawer-summary-flex">
+                    {/* Product Thumbnail with Zoom Hover preview */}
+                    <div
+                      className="drawer-thumb-box"
+                      onMouseEnter={(e) => {
+                        if (!activeThumbUrl) return;
+                        setImgPreview(buildHoverPreview(activeThumbUrl, e.currentTarget));
                       }}
-                      rows={2}
-                      className={`drawer-title-textarea ${
-                        isDraftExceeded ? "textarea-limit-exceeded" : ""
-                      }`}
-                      placeholder={t("drawer.enterTitlePlaceholder")}
-                      autoFocus
-                    />
-                    <div className="drawer-title-edit-actions">
-                      <span
-                        className={`drawer-edit-char-counter ${
-                          isDraftExceeded ? "counter-warn" : ""
-                        }`}
-                      >
-                        {titleDraftLength}/70
-                      </span>
+                      onMouseLeave={() => setImgPreview(null)}
+                      title={t("drawer.imageHoverTooltip")}
+                    >
+                      {activeThumbUrl ? (
+                        <img
+                          src={activeThumbUrl}
+                          alt={title}
+                          className="drawer-thumb-img"
+                        />
+                      ) : (
+                        <span className="drawer-thumb-empty">—</span>
+                      )}
+                    </div>
 
-                      <div className="drawer-edit-buttons-group">
-                        {(demoMode || aiTitleAvailable) ? <button
-                          type="button"
-                          onClick={demoMode ? handleAiShortenTitle : () => void handleRealAiTitle()}
-                          disabled={syncing || isGeneratingAiTitle || (!demoMode && (!serverLoaded || saving))}
-                          className="drawer-btn-ai-shorten"
-                          title={demoMode ? t("drawer.aiShortenTooltip") : "Отправить название в ИИ для предложения; результат потребуется проверить и сохранить"}
+                    {/* Product Title & Identifiers */}
+                    <div className="drawer-summary-details">
+                      {/* Meta pills row */}
+                      <div className="drawer-badges-row">
+                        <span className="drawer-ean-tag" title={t("drawer.copyEan")}>
+                          <span>{product.ean}</span>
+                          <button
+                            type="button"
+                            className="drawer-inline-copy-btn"
+                            onClick={handleCopyEan}
+                            title={t("drawer.copyEan")}
+                          >
+                            {copiedEan ? (
+                              <Check size={11} style={{ color: "#22c55e" }} />
+                            ) : (
+                              <Copy size={11} />
+                            )}
+                          </button>
+                        </span>
+
+                        {/* Character limit pill */}
+                        <span
+                          className={`drawer-char-pill ${product.titleOrigin === "SOURCE" ? "pill-source" : isTitleExceeded ? "pill-exceeded" : "pill-valid"}`}
+                          title={
+                            product.titleOrigin === "SOURCE"
+                              ? tr(`Исходное название: ${titleLength} символов. Оно не изменяется; внутренняя проверка применяется к отдельной целевой версии.`, `Source title: ${titleLength} characters. It stays unmodified; internal checks apply to a separate target version.`)
+                              : isTitleExceeded
+                                ? t("drawer.titleLengthExceeded", { len: titleLength })
+                                : `(${titleLength}/70)`
+                          }
                         >
-                          {isGeneratingAiTitle ? (
-                            <Loader2 size={11} className="spin" />
-                          ) : (
-                            <Sparkles size={11} />
+                          {isTitleExceeded && product.titleOrigin !== "SOURCE" && (
+                            <AlertTriangle size={11} className="pill-warn-icon" />
                           )}
-                          <span>{t("drawer.aiShorten")}</span>
-                        </button> : null}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsEditingTitle(false);
-                            setTitleDraft(title);
-                          }}
-                          className="drawer-btn-cancel-edit"
-                        >
-                          {t("drawer.cancel")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleSaveTitle}
-                          className="drawer-btn-save-edit"
-                        >
-                          <Check size={12} />
-                          <span>{t("drawer.save")}</span>
-                        </button>
+                          {product.titleOrigin === "SOURCE" ? `${titleLength} ${tr("исх.", "src.")}` : `(${titleLength}/70)`}
+                        </span>
+
+                        {/* Sync status badge */}
+                        {(product.isSyncedWithOtto || latestSource) ? (
+                          <span className="drawer-sync-badge badge-synced">
+                            <Check size={10} /> {t("drawer.syncOtto")}
+                          </span>
+                        ) : product.hasAiAttributes ? (
+                          <span className="drawer-sync-badge badge-ai">
+                            <Sparkles size={10} /> {t("drawer.autoAi")}
+                          </span>
+                        ) : (
+                          <span className="drawer-sync-badge badge-pending">
+                            {t("drawer.needsFilling")}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Editable Title Section */}
+                      {isEditingTitle ? (
+                        <div className="drawer-title-edit-box">
+                          <textarea
+                            disabled={saving || syncing || isGeneratingAiTitle}
+                            value={titleDraft}
+                            onChange={(e) => setTitleDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.shiftKey) {
+                                e.preventDefault();
+                                handleSaveTitle();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setIsEditingTitle(false);
+                                setTitleDraft(title);
+                              }
+                            }}
+                            rows={2}
+                            className={`drawer-title-textarea ${isDraftExceeded ? "textarea-limit-exceeded" : ""
+                              }`}
+                            placeholder={t("drawer.enterTitlePlaceholder")}
+                            autoFocus
+                          />
+                          <div className="drawer-title-edit-actions">
+                            <span
+                              className={`drawer-edit-char-counter ${isDraftExceeded ? "counter-warn" : ""
+                                }`}
+                            >
+                              {titleDraftLength}/70
+                            </span>
+
+                            <div className="drawer-edit-buttons-group">
+                              {(demoMode || aiTitleAvailable) ? <button
+                                type="button"
+                                onClick={demoMode ? handleAiShortenTitle : () => void handleRealAiTitle()}
+                                disabled={syncing || isGeneratingAiTitle || (!demoMode && (!serverLoaded || saving))}
+                                className="drawer-btn-ai-shorten"
+                                title={demoMode ? t("drawer.aiShortenTooltip") : tr("Отправить название в ИИ для предложения; результат потребуется проверить и сохранить", "Send title to AI for a suggestion; you will need to review and save the result")}
+                              >
+                                {isGeneratingAiTitle ? (
+                                  <Loader2 size={11} className="spin" />
+                                ) : (
+                                  <Sparkles size={11} />
+                                )}
+                                <span>{t("drawer.aiShorten")}</span>
+                              </button> : null}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsEditingTitle(false);
+                                  setTitleDraft(title);
+                                }}
+                                className="drawer-btn-cancel-edit"
+                              >
+                                {t("drawer.cancel")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleSaveTitle}
+                                className="drawer-btn-save-edit"
+                              >
+                                <Check size={12} />
+                                <span>{t("drawer.save")}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="drawer-title-display-box group">
+                          <p
+                            className={`drawer-title-p ${isTitleExceeded ? "title-color-exceeded" : ""
+                              }`}
+                            title={title}
+                          >
+                            {title}
+                          </p>
+                          <button
+                            type="button"
+                            disabled={!demoMode && (!serverLoaded || serverLoading || saving || syncing || isGeneratingAiTitle)}
+                            onClick={() => {
+                              setTitleDraft(title);
+                              setIsEditingTitle(true);
+                            }}
+                            className="drawer-pencil-edit-trigger"
+                            title={t("drawer.editTitleTooltip")}
+                            aria-label={t("drawer.editTitleTooltip")}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          {(!demoMode && aiTitleAvailable) ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRealAiTitle()}
+                              disabled={syncing || isGeneratingAiTitle || !serverLoaded || saving}
+                              className="drawer-btn-ai-shorten"
+                              title={t("drawer.aiShortenTooltip")}
+                            >
+                              {isGeneratingAiTitle ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
+                              <span>{t("drawer.aiShorten")}</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      )}
+
+                      {/* Price Display */}
+                      <div className="drawer-price-indicator-row">
+                        {demoMode ? <span className="price-label-old">{t("drawer.initialPrice")}: {formatPriceEur(priceProduct.oldStandardPriceCents)}</span> : <span className="price-label-old">
+                          OTTO: {priceProduct.ottoSourcePriceCents != null ? formatPriceEur(priceProduct.ottoSourcePriceCents) : tr("нет данных", "no data")}
+                          {priceProduct.aftercoolSourcePriceCents != null ? ` · Aftercool: ${formatPriceEur(priceProduct.aftercoolSourcePriceCents)}` : ""}
+                        </span>}
+                        {targetPriceAvailable && restartPriceCents !== undefined ? <>
+                          <span className="price-divider">→</span>
+                          <span className="price-label-restart">
+                            {t("drawer.restartPrice")}: <strong>{formatPriceEur(restartPriceCents)}</strong>
+                          </span>
+                          <span className="price-discount-tag">(-{discountAmount}, {tr("затем ,99", "then .99")})</span>
+                        </> : <span className="price-label-restart"><strong>{tr("Целевая цена не подтверждена", "Target price not confirmed")}</strong></span>}
                       </div>
                     </div>
                   </div>
-                ) : (
-                  <div className="drawer-title-display-box group">
-                    <p
-                      className={`drawer-title-p ${
-                        isTitleExceeded ? "title-color-exceeded" : ""
-                      }`}
-                      title={title}
-                    >
-                      {title}
-                    </p>
-                    <button
-                      type="button"
-                      disabled={!demoMode && (!serverLoaded || serverLoading || saving || syncing || isGeneratingAiTitle)}
-                      onClick={() => {
-                        setTitleDraft(title);
-                        setIsEditingTitle(true);
-                      }}
-                      className="drawer-pencil-edit-trigger"
-                      title={t("drawer.editTitleTooltip")}
-                      aria-label={t("drawer.editTitleTooltip")}
-                    >
-                      <Pencil size={12} />
-                    </button>
-                  </div>
-                )}
-
-                {/* Price Display */}
-                <div className="drawer-price-indicator-row">
-                  {demoMode ? <span className="price-label-old">{t("drawer.initialPrice")}: {formatPriceEur(priceProduct.oldStandardPriceCents)}</span> : <span className="price-label-old">
-                    OTTO: {priceProduct.ottoSourcePriceCents != null ? formatPriceEur(priceProduct.ottoSourcePriceCents) : "нет данных"}
-                    {priceProduct.aftercoolSourcePriceCents != null ? ` · Aftercool: ${formatPriceEur(priceProduct.aftercoolSourcePriceCents)}` : ""}
-                  </span>}
-                  {targetPriceAvailable && restartPriceCents !== undefined ? <>
-                    <span className="price-divider">→</span>
-                    <span className="price-label-restart">
-                      {t("drawer.restartPrice")}: <strong>{formatPriceEur(restartPriceCents)}</strong>
-                    </span>
-                    <span className="price-discount-tag">(-{discountAmount}, затем ,99)</span>
-                  </> : <span className="price-label-restart"><strong>Целевая цена не подтверждена</strong></span>}
-                </div>
-              </div>
-            </div>
-            {galleryUrls.length > 1 ? (
-              <div className="drawer-gallery-strip" role="list" aria-label="Галерея изображений">
-                {galleryUrls.map((url, idx) => (
-                  <button
-                    key={url}
-                    type="button"
-                    className={`drawer-gallery-chip ${url === activeThumbUrl ? "is-active" : ""}`}
-                    onClick={() => setSelectedThumbUrl(url)}
-                    onMouseEnter={(e) => setImgPreview(buildHoverPreview(url, e.currentTarget))}
-                    onMouseLeave={() => setImgPreview(null)}
-                    title={`Фото ${idx + 1} из ${galleryUrls.length}`}
-                  >
-                    <img src={url} alt={`${title} (${idx + 1})`} />
-                  </button>
-                ))}
-              </div>
-            ) : null}
+                  {galleryUrls.length > 1 ? (
+                    <div className="drawer-gallery-strip" role="list" aria-label={tr("Галерея изображений", "Image gallery")}>
+                      {galleryUrls.map((url, idx) => (
+                        <button
+                          key={url}
+                          type="button"
+                          className={`drawer-gallery-chip ${url === activeThumbUrl ? "is-active" : ""}`}
+                          onClick={() => setSelectedThumbUrl(url)}
+                          onMouseEnter={(e) => setImgPreview(buildHoverPreview(url, e.currentTarget))}
+                          onMouseLeave={() => setImgPreview(null)}
+                          title={tr(`Фото ${idx + 1} из ${galleryUrls.length}`, `Photo ${idx + 1} of ${galleryUrls.length}`)}
+                        >
+                          <img src={url} alt={`${title} (${idx + 1})`} />
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                 </>
               );
             })()}
@@ -1161,7 +1260,7 @@ export function ProductDrawer({
               ========================================================= */}
           {!demoMode && product.sourceTitle && (
             <div className="source-title-reference">
-              <span>Исходное название (источник, без изменений)</span>
+              <span>{tr("Исходное название (источник, без изменений)", "Source title (read-only reference)")}</span>
               <div>{product.sourceTitle}</div>
             </div>
           )}
@@ -1173,7 +1272,7 @@ export function ProductDrawer({
                 <span className="banner-alert-text">
                   <strong>{t("drawer.titleLengthExceeded", { len: titleLength })}</strong>{" "}
                   {product.titleOrigin === "SOURCE"
-                    ? "Это исходное название и оно не изменяется. При подготовке OttoRestart создаст отдельную безопасно сокращённую версию; если нельзя сохранить идентификаторы и важные данные, подготовка остановится."
+                    ? tr("Это исходное название и оно не изменяется. При подготовке OttoRestart создаст отдельную безопасно сокращённую версию; если нельзя сохранить идентификаторы и важные данные, подготовка остановится.", "This is the original source title and it stays unmodified. During preparation OttoRestart will generate a safely shortened version; if key identifiers cannot be preserved, preparation stops.")
                     : t("drawer.titleExceededNote")}
                 </span>
               </div>
@@ -1182,7 +1281,7 @@ export function ProductDrawer({
                 onClick={demoMode ? handleAiShortenTitle : () => void handleRealAiTitle()}
                 disabled={syncing || isGeneratingAiTitle || (!demoMode && (!serverLoaded || saving))}
                 className="banner-action-ai-btn"
-                title={demoMode ? t("drawer.aiShortenTooltip") : "Отправить название в ИИ для предложения; результат потребуется проверить и сохранить"}
+                title={demoMode ? t("drawer.aiShortenTooltip") : tr("Отправить название в ИИ для предложения; результат потребуется проверить и сохранить", "Send title to AI for a suggestion; review and save before publishing")}
               >
                 {isGeneratingAiTitle ? (
                   <Loader2 size={11} className="spin" />
@@ -1219,7 +1318,7 @@ export function ProductDrawer({
                   title={t("drawer.syncOtto")}
                 >
                   <CloudDownload size={12} />
-                  <span>{syncing ? "Синхронизация…" : t("drawer.syncOtto")}</span>
+                  <span>{syncing ? tr("Синхронизация…", "Syncing…") : t("drawer.syncOtto")}</span>
                 </button>
                 {(demoMode || aiTitleAvailable) ? <button
                   type="button"
@@ -1250,8 +1349,8 @@ export function ProductDrawer({
                 type="text"
                 value={attrSearch}
                 onChange={(e) => setAttrSearch(e.target.value)}
-                placeholder="Поиск по названию или значению атрибута..."
-                aria-label="Поиск атрибутов"
+                placeholder={tr("Поиск по названию или значению атрибута...", "Search by attribute name or value...")}
+                aria-label={tr("Поиск атрибутов", "Search attributes")}
                 className="drawer-attr-search-input"
               />
               {attrSearch && (
@@ -1259,8 +1358,8 @@ export function ProductDrawer({
                   type="button"
                   onClick={() => setAttrSearch("")}
                   className="drawer-attr-search-clear"
-                  aria-label="Очистить поиск атрибутов"
-                  title="Очистить"
+                  aria-label={tr("Очистить поиск атрибутов", "Clear attributes search")}
+                  title={tr("Очистить", "Clear")}
                 >
                   <X size={13} />
                 </button>
@@ -1326,7 +1425,7 @@ export function ProductDrawer({
               <div className="drawer-attrs-section">
                 {normalizedAttrQuery && totalVisibleAttrs === 0 && (
                   <div className="category-empty-msg" style={{ textAlign: "center", padding: "14px", border: "1px dashed var(--line)", borderRadius: "10px" }}>
-                    Атрибуты по запросу «{attrSearch.trim()}» не найдены
+                    {tr(`Атрибуты по запросу «${attrSearch.trim()}» не найдены`, `No attributes found for "${attrSearch.trim()}"`)}
                   </div>
                 )}
 
@@ -1531,9 +1630,9 @@ export function ProductDrawer({
               <div className="details-expanded-inner">
                 <div className={restartUvpCents !== undefined && !demoMode ? "pricing-mini-grid pricing-mini-grid-uvp" : "pricing-mini-grid"}>
                   <div className="pricing-card card-old">
-                    <span className="pricing-card-sub">{demoMode ? t("drawer.priceBeforeDrop") : targetPriceAvailable ? "Выбранная база расчёта" : "Исходные цены OTTO / Aftercool"}</span>
+                    <span className="pricing-card-sub">{demoMode ? t("drawer.priceBeforeDrop") : targetPriceAvailable ? tr("Выбранная база расчёта", "Selected base price") : tr("Исходные цены OTTO / Aftercool", "Source OTTO / Aftercool prices")}</span>
                     <strong className="pricing-card-val">
-                      {demoMode ? formatPriceEur(priceProduct.oldStandardPriceCents) : targetPriceAvailable ? formatPriceEur(priceProduct.oldStandardPriceCents) : sourcePriceAvailable ? "См. источники ниже" : "Не получена"}
+                      {demoMode ? formatPriceEur(priceProduct.oldStandardPriceCents) : targetPriceAvailable ? formatPriceEur(priceProduct.oldStandardPriceCents) : sourcePriceAvailable ? tr("См. источники ниже", "See sources below") : tr("Не получена", "Unavailable")}
                     </strong>
                   </div>
                   <div className="pricing-card card-discount">
@@ -1545,7 +1644,7 @@ export function ProductDrawer({
                   <div className="pricing-card card-restart">
                     <span className="pricing-card-sub">{t("drawer.newRestartPrice")}</span>
                     <strong className="pricing-card-val color-green">
-                      {targetPriceAvailable && restartPriceCents !== undefined ? formatPriceEur(restartPriceCents) : "Не подтверждена"}
+                      {targetPriceAvailable && restartPriceCents !== undefined ? formatPriceEur(restartPriceCents) : tr("Не подтверждена", "Not confirmed")}
                     </strong>
                   </div>
                   {!demoMode && restartUvpCents !== undefined && (
@@ -1556,11 +1655,11 @@ export function ProductDrawer({
                   )}
                 </div>
                 {!demoMode && <p className="safe-note">
-                  {`OTTO standardPrice: ${priceProduct.ottoSourcePriceCents !== null && priceProduct.ottoSourcePriceCents !== undefined ? formatPriceEur(priceProduct.ottoSourcePriceCents) : "нет подтверждённых данных"}`}
+                  {`OTTO standardPrice: ${priceProduct.ottoSourcePriceCents !== null && priceProduct.ottoSourcePriceCents !== undefined ? formatPriceEur(priceProduct.ottoSourcePriceCents) : tr("нет подтверждённых данных", "no confirmed data")}`}
                   {priceProduct.aftercoolSourcePriceCents !== null && priceProduct.aftercoolSourcePriceCents !== undefined
                     ? ` · Aftercool Startpreis: ${formatPriceEur(priceProduct.aftercoolSourcePriceCents)}` : ""}
-                  {` · ${targetPriceAvailable ? `целевая цена рассчитана по ${priceSourceLabel ?? "подтверждённому источнику"}` : "целевая цена не подтверждена; статус готовности не меняется"}`}
-                  {priceProduct.priceCapturedAt ? ` · снимок: ${new Date(priceProduct.priceCapturedAt).toLocaleString("ru-RU")}` : ""}
+                  {` · ${targetPriceAvailable ? tr(`целевая цена рассчитана по ${priceSourceLabel ?? "подтверждённому источнику"}`, `target price calculated from ${priceSourceLabel ?? "confirmed source"}`) : tr("целевая цена не подтверждена; статус готовности не меняется", "target price not confirmed; readiness status unchanged")}`}
+                  {priceProduct.priceCapturedAt ? ` · ${tr("снимок:", "snapshot:")} ${new Date(priceProduct.priceCapturedAt).toLocaleString(locale)}` : ""}
                 </p>}
               </div>
             </details>
@@ -1628,22 +1727,22 @@ export function ProductDrawer({
               ) : (
                 <Save size={14} />
               )}
-              <span>{saving ? t("drawer.saving") : demoMode ? t("drawer.save") : "Сохранить изменения"}</span>
+              <span>{saving ? t("drawer.saving") : demoMode ? t("drawer.save") : tr("Сохранить изменения", "Save changes")}</span>
             </button> : null}
             {!demoMode && <span className={draftError ? "drawer-save-error" : "safe-note"} style={draftError ? { color: "#ff7777", flexBasis: "100%", whiteSpace: "normal" } : undefined} role={draftError ? "alert" : undefined}>
-              {draftError || (serverLoading ? "Загружаем сохранённые изменения…" : saveNotice)}
+              {draftError || (serverLoading ? tr("Загружаем сохранённые изменения…", "Loading saved edits…") : saveNotice)}
             </span>}
             {!demoMode && (serverConflict || (!serverLoaded && !serverLoading)) && <button type="button" className="drawer-footer-btn-secondary" disabled={syncing || isGeneratingAiTitle} onClick={() => {
-              if (!serverConflict || window.confirm("Обновить данные с сервера? Текущие несохранённые изменения будут заменены.")) setReloadEdit((value) => value + 1);
-            }}>Обновить с сервера</button>}
+              if (!serverConflict || window.confirm(tr("Обновить данные с сервера? Текущие несохранённые изменения будут заменены.", "Reload data from server? Current unsaved edits will be replaced."))) setReloadEdit((value) => value + 1);
+            }}>{tr("Обновить с сервера", "Reload from server")}</button>}
             {!demoMode && serverLoaded && localDraft && !importedDraft && <button type="button" className="drawer-footer-btn-secondary" disabled={syncing || isGeneratingAiTitle} onClick={() => {
-              if (serverVersion > 0 && !window.confirm("Загрузить локальный черновик в форму? При сохранении он заменит текущие серверные изменения.")) return;
+              if (serverVersion > 0 && !window.confirm(tr("Загрузить локальный черновик в форму? При сохранении он заменит текущие серверные изменения.", "Load local draft into the form? Saving will overwrite current server edits."))) return;
               setTitle(localDraft.title); setTitleDraft(localDraft.title); setIsEditingTitle(false);
               isUserCategoryChangeRef.current = false;
               setCategory(localDraft.category); setAttributes(localDraft.attributes); attributesRef.current = localDraft.attributes;
               setAiFilledAttrs(new Set());
-              setImportedDraft(localDraft); setSaveNotice("Локальные изменения загружены в форму. Сохраните их на сервере.");
-            }}>Перенести локальный черновик</button>}
+              setImportedDraft(localDraft); setSaveNotice(tr("Локальные изменения загружены в форму. Сохраните их на сервере.", "Local edits loaded into form. Save them to the server."));
+            }}>{tr("Перенести локальный черновик", "Restore local draft")}</button>}
           </div>
         </div>
 

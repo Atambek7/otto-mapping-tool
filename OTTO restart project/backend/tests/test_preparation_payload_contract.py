@@ -12,7 +12,10 @@ class PreparationPayloadContractTests(unittest.TestCase):
         self.assertEqual(data['packingUnits'][0],{'width':205,'height':78,'length':90,'weight':1})
         self.assertEqual(evidence['strategy'],'OTTOFLOW_FORMATTER')
         source={'packingUnits':[{'weight':25}],'packingUnitCount':1}
-        self.assertEqual(build_logistics({'logistics':source},{},{})[0],source)
+        self.assertEqual(
+            build_logistics({'logistics':source},{},{})[0],
+            {'packingUnits':[{'weight':25,'width':10,'height':10,'length':10}],'packingUnitCount':1},
+        )
         self.assertEqual(build_logistics({}, {}, {})[0]['packingUnits'][0],{'width':10,'height':10,'length':10,'weight':1})
 
     def test_attribute_normalization_is_schema_bound_and_idempotent(self):

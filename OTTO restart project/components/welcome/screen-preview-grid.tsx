@@ -16,6 +16,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
+import { useLocaleText } from "@/features/i18n";
 
 interface ScreenItem {
   title: string;
@@ -25,45 +26,15 @@ interface ScreenItem {
   mockupKind: "afterbuy" | "candidates" | "qc" | "queue";
 }
 
-const screens: ScreenItem[] = [
-  {
-    title: "Товары Afterbuy",
-    desc: "Каталоги фабрик и единая таблица товаров 3/12M.",
-    href: "/afterbuy",
-    icon: Factory,
-    mockupKind: "afterbuy",
-  },
-  {
-    title: "Напрямую из ОТТО",
-    desc: "Снятые позиции OTTO и оптимизация карточек.",
-    href: "/direct-otto",
-    icon: Send,
-    mockupKind: "candidates",
-  },
-  {
-    title: "OTTO Library",
-    desc: "Библиотека связей и пул свободных EAN.",
-    href: "/library",
-    icon: BookOpen,
-    mockupKind: "qc",
-  },
-  {
-    title: "Настройки",
-    desc: "Конфигурация аккаунтов JV/XL и интеграций.",
-    href: "/settings",
-    icon: Settings2,
-    mockupKind: "queue",
-  },
-];
-
 /* 1. Afterbuy Illustration: Stylized catalog miniatures and factory cards */
 function AfterbuyIllustration() {
+  const { tr } = useLocaleText();
   return (
     <div className="screen-illustration ill-afterbuy" aria-hidden="true">
       <div className="ill-header-strip">
         <span className="ill-strip-badge">
           <Factory size={12} />
-          <span>Каталоги фабрик</span>
+          <span>{tr("Каталоги фабрик", "Factory catalogs")}</span>
         </span>
         <span className="ill-strip-pill">Aftercool JV / XL</span>
       </div>
@@ -77,7 +48,7 @@ function AfterbuyIllustration() {
             <span className="ill-f-name">Elena_S 504014</span>
             <div className="ill-f-meta">
               <span className="pill-3m-mini">3M</span>
-              <span>14 тов.</span>
+              <span>{tr("14 тов.", "14 items")}</span>
             </div>
           </div>
         </div>
@@ -90,7 +61,7 @@ function AfterbuyIllustration() {
             <span className="ill-f-name">Timur_18 503916</span>
             <div className="ill-f-meta">
               <span className="pill-12m-mini">12M</span>
-              <span>38 тов.</span>
+              <span>{tr("38 тов.", "38 items")}</span>
             </div>
           </div>
         </div>
@@ -103,7 +74,7 @@ function AfterbuyIllustration() {
             <span className="ill-f-name">Bemente 504123</span>
             <div className="ill-f-meta">
               <span className="pill-3m-mini">3M</span>
-              <span>21 тов.</span>
+              <span>{tr("21 тов.", "21 items")}</span>
             </div>
           </div>
         </div>
@@ -114,14 +85,15 @@ function AfterbuyIllustration() {
 
 /* 2. Candidates 3/12M Illustration: Compact product table with 3M/12M badges and status pills */
 function CandidatesIllustration() {
+  const { tr } = useLocaleText();
   return (
     <div className="screen-illustration ill-candidates" aria-hidden="true">
       <div className="ill-mini-table">
         <div className="ill-table-head">
-          <span>Товар</span>
-          <span>Период</span>
-          <span>Цена</span>
-          <span>Статус</span>
+          <span>{tr("Товар", "Product")}</span>
+          <span>{tr("Период", "Period")}</span>
+          <span>{tr("Цена", "Price")}</span>
+          <span>{tr("Статус", "Status")}</span>
         </div>
 
         <div className="ill-table-row">
@@ -134,7 +106,7 @@ function CandidatesIllustration() {
           </div>
           <span className="ill-price-val">839,99 €</span>
           <div>
-            <span className="ill-status-pill green">Готово</span>
+            <span className="ill-status-pill green">{tr("Готово", "Ready")}</span>
           </div>
         </div>
 
@@ -148,7 +120,7 @@ function CandidatesIllustration() {
           </div>
           <span className="ill-price-val">1 184,99 €</span>
           <div>
-            <span className="ill-status-pill amber">ИИ-назв.</span>
+            <span className="ill-status-pill amber">{tr("ИИ-назв.", "AI title")}</span>
           </div>
         </div>
       </div>
@@ -158,6 +130,7 @@ function CandidatesIllustration() {
 
 /* 3. Quality Control Illustration: Checklist with checkmarks, glowing shield, and validation pills */
 function QualityControlIllustration() {
+  const { tr } = useLocaleText();
   return (
     <div className="screen-illustration ill-qc" aria-hidden="true">
       <div className="ill-qc-layout">
@@ -166,7 +139,7 @@ function QualityControlIllustration() {
             <ShieldCheck size={22} strokeWidth={2.4} />
           </div>
           <span className="ill-qc-score">100% QC</span>
-          <span className="ill-qc-sub">Проверено</span>
+          <span className="ill-qc-sub">{tr("Проверено", "Verified")}</span>
         </div>
 
         <div className="ill-qc-checklist">
@@ -174,15 +147,15 @@ function QualityControlIllustration() {
             <div className="ill-check-dot">
               <Check size={10} strokeWidth={3} />
             </div>
-            <span className="ill-qc-label">Заголовок OTTO</span>
-            <span className="ill-qc-tag green">≤ 70 симв.</span>
+            <span className="ill-qc-label">{tr("Заголовок OTTO", "OTTO Title")}</span>
+            <span className="ill-qc-tag green">{tr("≤ 70 симв.", "≤ 70 chars")}</span>
           </div>
 
           <div className="ill-qc-item">
             <div className="ill-check-dot">
               <Check size={10} strokeWidth={3} />
             </div>
-            <span className="ill-qc-label">Категория</span>
+            <span className="ill-qc-label">{tr("Категория", "Category")}</span>
             <span className="ill-qc-tag blue">OTTO Verified</span>
           </div>
 
@@ -190,8 +163,8 @@ function QualityControlIllustration() {
             <div className="ill-check-dot">
               <Check size={10} strokeWidth={3} />
             </div>
-            <span className="ill-qc-label">Характеристики</span>
-            <span className="ill-qc-tag amber">8/8 заполнены</span>
+            <span className="ill-qc-label">{tr("Характеристики", "Attributes")}</span>
+            <span className="ill-qc-tag amber">{tr("8/8 заполнены", "8/8 filled")}</span>
           </div>
         </div>
       </div>
@@ -201,15 +174,16 @@ function QualityControlIllustration() {
 
 /* 4. Queue / Scheduler Illustration: Timeline with scheduled batches, rate and status blocks */
 function QueueIllustration() {
+  const { tr } = useLocaleText();
   return (
     <div className="screen-illustration ill-queue" aria-hidden="true">
       <div className="ill-timeline-header">
         <div className="ill-timeline-title">
           <CalendarDays size={12} />
-          <span>График Drip Feed</span>
+          <span>{tr("График Drip Feed", "Drip Feed Schedule")}</span>
         </div>
         <span className="ill-timeline-rate">
-          <Zap size={10} /> 10 тов. / час
+          <Zap size={10} /> {tr("10 тов. / час", "10 items / hr")}
         </span>
       </div>
 
@@ -222,16 +196,16 @@ function QueueIllustration() {
         </div>
 
         <div className="ill-timeline-blocks">
-          <div className="ill-slot done" title="Партия #14 — Отправлено">
-            <span className="slot-label">День 1 (25)</span>
+          <div className="ill-slot done" title={tr("Партия #14 — Отправлено", "Batch #14 — Sent")}>
+            <span className="slot-label">{tr("День 1 (25)", "Day 1 (25)")}</span>
           </div>
 
-          <div className="ill-slot active" title="Drip Feed #15 — В процессе">
-            <span className="slot-label">Drip Feed День 2</span>
+          <div className="ill-slot active" title={tr("Drip Feed #15 — В процессе", "Drip Feed #15 — Running")}>
+            <span className="slot-label">{tr("Drip Feed День 2", "Drip Feed Day 2")}</span>
           </div>
 
-          <div className="ill-slot pending" title="Партия #16 — Запланировано">
-            <span className="slot-label">День 3</span>
+          <div className="ill-slot pending" title={tr("Партия #16 — Запланировано", "Batch #16 — Scheduled")}>
+            <span className="slot-label">{tr("День 3", "Day 3")}</span>
           </div>
         </div>
       </div>
@@ -240,14 +214,46 @@ function QueueIllustration() {
 }
 
 export function ScreenPreviewGrid() {
+  const { tr } = useLocaleText();
+  const screens: ScreenItem[] = [
+    {
+      title: tr("Товары Afterbuy", "Afterbuy Products"),
+      desc: tr("Каталоги фабрик и единая таблица товаров 3/12M.", "Factory catalogs and unified 3/12M product table."),
+      href: "/afterbuy",
+      icon: Factory,
+      mockupKind: "afterbuy",
+    },
+    {
+      title: tr("Напрямую из ОТТО", "Direct OTTO"),
+      desc: tr("Снятые позиции OTTO и оптимизация карточек.", "Delisted OTTO items and listing optimization."),
+      href: "/direct-otto",
+      icon: Send,
+      mockupKind: "candidates",
+    },
+    {
+      title: "OTTO Library",
+      desc: tr("Библиотека связей и пул свободных EAN.", "EAN link library and available EAN pool."),
+      href: "/library",
+      icon: BookOpen,
+      mockupKind: "qc",
+    },
+    {
+      title: tr("Настройки", "Settings"),
+      desc: tr("Конфигурация аккаунтов JV/XL и интеграций.", "JV/XL account and integration configuration."),
+      href: "/settings",
+      icon: Settings2,
+      mockupKind: "queue",
+    },
+  ];
+
   return (
     <section className="welcome-screens-section" aria-labelledby="screens-title">
       <div className="section-title-wrap">
         <h3 id="screens-title" className="section-heading-title">
-          Основные экраны системы
+          {tr("Основные экраны системы", "Core system screens")}
         </h3>
         <p className="section-heading-subtitle">
-          Ключевые разделы OTTO Restart, с которых стоит начать работу.
+          {tr("Ключевые разделы OTTO Restart, с которых стоит начать работу.", "Key OTTO Restart sections to start working with.")}
         </p>
       </div>
 
@@ -256,10 +262,10 @@ export function ScreenPreviewGrid() {
           const Icon = screen.icon;
           return (
             <Link
-              key={screen.title}
+              key={screen.href}
               href={screen.href}
               className="screen-nav-card"
-              title={`Перейти в раздел: ${screen.title}`}
+              title={`${tr("Перейти в раздел:", "Open section:")} ${screen.title}`}
             >
               {/* Dynamic Screen UI Illustration */}
               {screen.mockupKind === "afterbuy" && <AfterbuyIllustration />}

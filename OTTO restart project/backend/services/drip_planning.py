@@ -315,7 +315,7 @@ def get_request(conn,account,request_id,*,page=1,page_size=50,query=None,status=
         {'id':request_id,'account':account}).mappings().all()
     job=conn.execute(text("SELECT id::text,state,last_error_code,attempts_in_cycle,max_attempts FROM background_jobs WHERE account=:account AND data_scope='PRODUCTION' AND job_type='drip.plan_create' AND payload_json->>'requestId'=:id ORDER BY created_at DESC,id DESC LIMIT 1"),{'id':request_id,'account':account}).mappings().first()
     item_count = int(row['item_count'])
-    if (query and str(query).strip()) or status or stage or batch_id:
+    if (query and str(query).strip()) or (status and status != 'all') or stage or batch_id:
         page_total=int(conn.execute(text(
             "SELECT COUNT(*) FROM restart_plan_request_items i JOIN candidate_episodes ce ON ce.id=i.candidate_episode_id "
             "AND ce.account=i.account AND ce.data_scope=i.data_scope JOIN source_products sp ON sp.id=ce.source_product_id "

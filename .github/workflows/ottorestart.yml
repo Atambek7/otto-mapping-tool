@@ -1,0 +1,62 @@
+name: OttoRestart checks
+on:
+  push:
+    branches: [main]
+    paths: ['OTTO restart project/**', '.github/workflows/ottorestart.yml']
+  pull_request:
+    paths: ['OTTO restart project/**', '.github/workflows/ottorestart.yml']
+  workflow_dispatch:
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: restart_test
+          POSTGRES_PASSWORD: restart_test
+          POSTGRES_DB: ottorestart_ci_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U restart_test" --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: OTTO restart project/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+        env:
+          OTTORESTART_TEST_DATABASE_URL: postgresql+psycopg://restart_test:restart_test@127.0.0.1:5432/ottorestart_ci_test
+          OTTORESTART_CELERY_ENABLED: 'false'
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: OTTO restart project
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: OTTO restart project/package-lock.json
+      - run: npm ci
+      - run: ./node_modules/.bin/tsc --noEmit --incremental false
+      - name: Run offline frontend tests
+        run: |
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf "$temp_dir"' EXIT
+          ./node_modules/.bin/tsc --strict --target ES2022 --module commonjs --moduleResolution node \
+            --esModuleInterop --skipLibCheck --rootDir . --outDir "$temp_dir" \
+            features/review/demo-service.ts features/queue/demo-queue-service.ts features/demo/service.ts
+          export OTTORESTART_DEMO_TEST_MODULE="$temp_dir/features/review/demo-service.js"
+          export OTTORESTART_DEMO_QUEUE_TEST_MODULE="$temp_dir/features/queue/demo-queue-service.js"
+          export OTTORESTART_DEMO_WORKSPACE_TEST_MODULE="$temp_dir/features/demo/service.js"
+          node --test tests/*.test.mjs tests/*.test.cjs
+      - run: npm run build
+        env:
+          NEXT_PUBLIC_OTTORESTART_MODE: PRODUCTION

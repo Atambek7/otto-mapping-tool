@@ -6,16 +6,21 @@ import { catalogDemoService } from "@/features/catalogs/service";
 import { ApiState } from "@/components/api-state";
 import { CatalogProductsTable } from "./catalog-products-table";
 import { useCatalogProducts } from "@/features/catalogs/use-catalog-products";
-import { useTranslation } from "@/features/i18n";
+import { useLocaleText, useTranslation } from "@/features/i18n";
 
 export function FactoryProductsView({ factoryId }: { factoryId: string }) {
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
   const {
     account,
     isDemo,
     hasLoaded,
     serverData,
     setServerPage,
+    loadingMore,
+    hasMore,
+    loadMore,
+    loadAll,
     updateServerFilters,
     items,
     metrics,
@@ -31,10 +36,11 @@ export function FactoryProductsView({ factoryId }: { factoryId: string }) {
     handleCategorySave,
     handleDrawerSave,
     handleSyncFromOtto,
+    handleMarkNewSeen,
   } = useCatalogProducts({ factoryId, source: "AFTERBUY" });
 
   const factory = isDemo ? catalogDemoService.getFactoryById(factoryId, account) : undefined;
-  const factoryName = factory ? factory.name : items[0]?.factoryName || `Фабрика #${factoryId}`;
+  const factoryName = factory ? factory.name : items[0]?.factoryName || `${tr("Фабрика", "Factory")} #${factoryId}`;
 
   if (loading && !hasLoaded) {
     return <ApiState kind="loading" label={t("common.loading")} />;
@@ -117,12 +123,17 @@ export function FactoryProductsView({ factoryId }: { factoryId: string }) {
         onDrawerSave={handleDrawerSave}
         onAssignDemoEan={handleAssignEans}
         onApplyAiTitles={handleApplyAiTitles}
-        onApplyAiAttributes={() => showToast("Атрибуты проверены по снимку OTTO.")}
-        onApplyAiCategories={() => showToast("Категории проверены по каталогу OTTO.")}
+        onApplyAiAttributes={() => showToast(tr("Атрибуты проверены по снимку OTTO.", "Attributes checked against OTTO snapshot."))}
+        onApplyAiCategories={() => showToast(tr("Категории проверены по каталогу OTTO.", "Categories checked against OTTO catalog."))}
         onSyncFromOtto={handleSyncFromOtto}
+        onMarkNewSeen={handleMarkNewSeen}
         showToast={showToast}
         serverPage={!isDemo && hasLoaded && serverData ? { ...serverData.page, over70Count: serverData.metrics?.over70Count ?? 0, categories: serverData.metrics?.categories ?? [] } : undefined}
         serverLoading={loading || Boolean(error)}
+        hasMore={hasMore}
+        loadingMore={loadingMore}
+        onLoadMore={() => void loadMore()}
+        onLoadAll={() => void loadAll()}
         onServerFiltersChange={updateServerFilters}
         onServerPageChange={setServerPage}
       />

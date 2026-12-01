@@ -5,6 +5,7 @@ import Link from "next/link";
 import { RefreshCw, Search } from "lucide-react";
 import { ApiState } from "@/components/api-state";
 import { RestartApiClient, RestartApiError } from "@/features/api/client";
+import { useLocaleText } from "@/features/i18n";
 import type { RestartPeriod, RestartProduct, RestartProductListResponse } from "@/features/api/types";
 import { useRestartAccount } from "@/features/state/restart-account";
 
@@ -29,13 +30,14 @@ function displayPrice(priceCents: number | null): string {
   return new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(priceCents / 100);
 }
 
-function displayDate(value: string | null): string {
+function displayDate(value: string | null, locale = "ru-RU"): string {
   if (!value) return "—";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("ru-RU");
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(locale);
 }
 
 function OttoSourceDetails({ product }: { product: RestartProduct }) {
+  const { tr } = useLocaleText();
   const [open, setOpen] = useState(false);
   const [sourceData, setSourceData] = useState<Record<string, unknown> | null>(
     Object.keys(product.sourceData ?? {}).length ? product.sourceData : null,
@@ -54,20 +56,20 @@ function OttoSourceDetails({ product }: { product: RestartProduct }) {
       })
       .catch((cause: unknown) => {
         if (!controller.signal.aborted) {
-          setError(cause instanceof Error ? cause.message : "Не удалось загрузить данные OTTO.");
+          setError(cause instanceof Error ? cause.message : tr("Не удалось загрузить данные OTTO.", "Failed to load OTTO data."));
         }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [open, product.account, product.candidateEpisodeId, sourceData]);
+  }, [open, product.account, product.candidateEpisodeId, sourceData, tr]);
 
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>Данные OTTO · атрибутов {product.attributes.length}</summary>
+      <summary>{tr("Данные OTTO · атрибутов", "OTTO data · attributes")} {product.attributes.length}</summary>
       {open ? (
-        loading ? <small>Загружаем исходные данные…</small>
+        loading ? <small>{tr("Загружаем исходные данные…", "Loading source data…")}</small>
           : error ? <small role="alert">{error}</small>
             : <pre className="production-source-data">{JSON.stringify(sourceData ?? {}, null, 2)}</pre>
       ) : null}
@@ -83,6 +85,7 @@ export function ProductionProductsView({
   backHref,
   backLabel,
 }: ProductionProductsViewProps) {
+  const { tr, locale } = useLocaleText();
   const { account, ready: accountReady } = useRestartAccount();
   const [result, setResult] = useState<RestartProductListResponse | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -156,7 +159,7 @@ export function ProductionProductsView({
   return (
     <div className="catalog-page production-products-view">
       {backHref && backLabel ? (
-        <nav className="catalog-breadcrumb" aria-label="Хлебные крошки">
+        <nav className="catalog-breadcrumb" aria-label={tr("Хлебные крошки", "Breadcrumb")}>
           <Link href={backHref}>{backLabel}</Link>
           <span className="breadcrumb-separator">/</span>
           <span className="current">{resolvedTitle}</span>
@@ -166,7 +169,7 @@ export function ProductionProductsView({
       <div className="factory-header">
         <div className="factory-title-block">
           <h1>{resolvedTitle}</h1>
-          <p className="tabular-nums">{description} (аккаунт {account})</p>
+          <p className="tabular-nums">{description} ({tr("аккаунт", "account")} {account})</p>
         </div>
         <div className="factory-header-actions">
           <button
@@ -174,57 +177,57 @@ export function ProductionProductsView({
             className="catalog-action-btn"
             onClick={() => setRefreshVersion((value) => value + 1)}
             disabled={loading}
-            title="Обновить проверенные данные backend"
+            title={tr("Обновить проверенные данные backend", "Refresh verified backend data")}
           >
             <RefreshCw size={14} />
-            <span>Обновить</span>
+            <span>{tr("Обновить", "Refresh")}</span>
           </button>
         </div>
       </div>
 
-      <section className="ottoflow-kpi-strip" aria-label="Сводка API по аккаунту">
+      <section className="ottoflow-kpi-strip" aria-label={tr("Сводка API по аккаунту", "Account API summary")}>
         <div className="ottoflow-kpi-tile">
-          <span className="kpi-label">Открытые кандидаты · аккаунт</span>
+          <span className="kpi-label">{tr("Открытые кандидаты · аккаунт", "Open candidates · account")}</span>
           <span className="kpi-value text-white tabular-nums">{accountMetrics?.total ?? "—"}</span>
         </div>
         <div className="ottoflow-kpi-tile">
-          <span className="kpi-label">3 месяца · аккаунт</span>
+          <span className="kpi-label">{tr("3 месяца · аккаунт", "3 months · account")}</span>
           <span className="kpi-value text-amber-400 tabular-nums">{accountMetrics?.count3m ?? "—"}</span>
         </div>
         <div className="ottoflow-kpi-tile">
-          <span className="kpi-label">12 месяцев · аккаунт</span>
+          <span className="kpi-label">{tr("12 месяцев · аккаунт", "12 months · account")}</span>
           <span className="kpi-value text-orange-400 tabular-nums">{accountMetrics?.count12m ?? "—"}</span>
         </div>
       </section>
 
       <div className="ottoflow-toolbar" role="search">
         <label className="ottoflow-search-wrap">
-          <span className="sr-only">Поиск по каталогу</span>
+          <span className="sr-only">{tr("Поиск по каталогу", "Search catalog")}</span>
           <Search size={16} className="search-icon" />
           <input
             type="search"
             className="ottoflow-search-input"
             maxLength={200}
-            placeholder="Поиск по SKU, EAN, MOIN, исходному названию или фабрике…"
+            placeholder={tr("Поиск по SKU, EAN, MOIN, исходному названию или фабрике…", "Search by SKU, EAN, MOIN, source title, or factory…")}
             value={query}
             onChange={(event) => { setQuery(event.target.value); setPage(1); }}
           />
         </label>
         <div className="ottoflow-toolbar-actions production-catalog-filters">
           <label>
-            <span>Период</span>
+            <span>{tr("Период", "Period")}</span>
             <select value={period} onChange={(event) => { setPeriod(event.target.value as RestartPeriod | ""); setPage(1); }}>
-              <option value="">Все</option>
+              <option value="">{tr("Все", "All")}</option>
               <option value="3M">3M</option>
               <option value="12M">12M</option>
             </select>
           </label>
           <label>
-            <span>Статус API</span>
+            <span>{tr("Статус API", "API status")}</span>
             <input
               type="text"
               maxLength={50}
-              placeholder="точное значение"
+              placeholder={tr("точное значение", "exact value")}
               value={status}
               onChange={(event) => { setStatus(event.target.value); setPage(1); }}
             />
@@ -232,18 +235,18 @@ export function ProductionProductsView({
         </div>
       </div>
 
-      {loading ? <ApiState kind="loading" label="Загружаем каталог из Restart API…" /> : null}
+      {loading ? <ApiState kind="loading" label={tr("Загружаем каталог из Restart API…", "Loading catalog from Restart API…")} /> : null}
       {!loading && error ? (
         <ApiState
           kind={permissionDenied ? "permission-denied" : "error"}
-          title={permissionDenied ? "Нет доступа к выбранному аккаунту" : "Каталог backend недоступен"}
-          description={apiError?.message ?? "Не удалось получить данные каталога. Локальные/demo данные не подставлялись."}
+          title={permissionDenied ? tr("Нет доступа к выбранному аккаунту", "Access denied for selected account") : tr("Каталог backend недоступен", "Backend catalog unavailable")}
+          description={apiError?.message ?? tr("Не удалось получить данные каталога. Локальные/demo данные не подставлялись.", "Failed to load catalog data. No local/demo fallback data was substituted.")}
           onRetry={() => setRefreshVersion((value) => value + 1)}
         />
       ) : null}
 
       {!loading && !error && result && result.items.length === 0 ? (
-        <ApiState kind="empty" title="Backend не вернул кандидатов для этих фильтров" description="Это результат account-scoped запроса к production API; локальные данные не подставлялись." />
+        <ApiState kind="empty" title={tr("Backend не вернул кандидатов для этих фильтров", "Backend returned no candidates for these filters")} description={tr("Это результат account-scoped запроса к production API; локальные данные не подставлялись.", "This is an account-scoped production API response; no local fallback data was substituted.")} />
       ) : null}
 
       {!loading && !error && result && result.items.length > 0 ? (
@@ -252,8 +255,8 @@ export function ProductionProductsView({
             <table className="ottoflow-table production-products-table">
               <thead>
                 <tr>
-                  <th>Период</th><th>SKU OTTO</th><th>EAN</th><th>Название</th><th>Фабрика</th>
-                  <th>Цена OTTO</th><th>Категория / данные</th><th>Статус backend</th><th>Изменён OTTO</th><th>Ошибки</th>
+                  <th>{tr("Период", "Period")}</th><th>SKU OTTO</th><th>EAN</th><th>{tr("Название", "Title")}</th><th>{tr("Фабрика", "Factory")}</th>
+                  <th>{tr("Цена OTTO", "OTTO Price")}</th><th>{tr("Категория / данные", "Category / data")}</th><th>{tr("Статус backend", "Backend status")}</th><th>{tr("Изменён OTTO", "OTTO modified")}</th><th>{tr("Ошибки", "Errors")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -262,11 +265,11 @@ export function ProductionProductsView({
                     <td>{displayValue(product.period)}</td>
                     <td>
                       <span className="tabular-nums">{displayValue(product.sku)}</span>
-                      {product.targetSku ? <small className="production-subvalue">Целевой SKU: {product.targetSku}</small> : null}
+                      {product.targetSku ? <small className="production-subvalue">{tr("Целевой SKU", "Target SKU")}: {product.targetSku}</small> : null}
                     </td>
                     <td>
                       <span className="tabular-nums">{displayValue(product.ean)}</span>
-                      {product.newEan ? <small className="production-subvalue">Целевой EAN: {product.newEan}</small> : null}
+                      {product.newEan ? <small className="production-subvalue">{tr("Целевой EAN", "Target EAN")}: {product.newEan}</small> : null}
                     </td>
                     <td>
                       {product.imageUrl ? (
@@ -285,13 +288,13 @@ export function ProductionProductsView({
                       <span className="status-pill">{product.status}</span>
                       <small className="production-subvalue">{product.classification} · {product.origin}</small>
                     </td>
-                    <td>{displayDate(product.lastModified)}</td>
+                    <td>{displayDate(product.lastModified, locale)}</td>
                     <td>
                       {product.errorCodes.length || product.errorTitles.length ? (
                         <details>
-                          <summary>Коды: {product.errorCodes.length} · тексты: {product.errorTitles.length}</summary>
-                          {product.errorCodes.length ? <small className="production-error-detail">Коды: {product.errorCodes.join(", ")}</small> : null}
-                          {product.errorTitles.length ? <small className="production-error-detail">Тексты: {product.errorTitles.join("; ")}</small> : null}
+                          <summary>{tr("Коды", "Codes")}: {product.errorCodes.length} · {tr("тексты", "messages")}: {product.errorTitles.length}</summary>
+                          {product.errorCodes.length ? <small className="production-error-detail">{tr("Коды", "Codes")}: {product.errorCodes.join(", ")}</small> : null}
+                          {product.errorTitles.length ? <small className="production-error-detail">{tr("Тексты", "Messages")}: {product.errorTitles.join("; ")}</small> : null}
                         </details>
                       ) : "—"}
                     </td>
@@ -300,12 +303,12 @@ export function ProductionProductsView({
               </tbody>
             </table>
           </div>
-          <div className="production-catalog-pagination" aria-label="Пагинация каталога">
-            <span>Всего после фильтрации: {pageInfo?.total ?? 0}</span>
+          <div className="production-catalog-pagination" aria-label={tr("Пагинация каталога", "Catalog pagination")}>
+            <span>{tr("Всего после фильтрации:", "Total filtered:")} {pageInfo?.total ?? 0}</span>
             <div>
-              <button type="button" className="catalog-action-btn" disabled={!pageInfo || pageInfo.page <= 1 || loading} onClick={() => setPage((value) => Math.max(1, value - 1))}>Назад</button>
-              <span>Страница {pageInfo?.page ?? page} / {pageInfo?.totalPages ?? 0}</span>
-              <button type="button" className="catalog-action-btn" disabled={!pageInfo || pageInfo.page >= pageInfo.totalPages || loading} onClick={() => setPage((value) => value + 1)}>Дальше</button>
+              <button type="button" className="catalog-action-btn" disabled={!pageInfo || pageInfo.page <= 1 || loading} onClick={() => setPage((value) => Math.max(1, value - 1))}>{tr("Назад", "Previous")}</button>
+              <span>{tr("Страница", "Page")} {pageInfo?.page ?? page} / {pageInfo?.totalPages ?? 0}</span>
+              <button type="button" className="catalog-action-btn" disabled={!pageInfo || pageInfo.page >= pageInfo.totalPages || loading} onClick={() => setPage((value) => value + 1)}>{tr("Дальше", "Next")}</button>
             </div>
           </div>
         </>

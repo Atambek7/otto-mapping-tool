@@ -178,6 +178,66 @@ class DiscoverySchedulePostgresTests(unittest.TestCase):
         self.assertGreater(next_slot, scheduled_at)
         self.assertEqual(enqueue_due_scans(self.engine, now=scheduled_at + timedelta(minutes=2)), [])
 
+    def test_confirm_partial_baseline_skips_unresolved_error_duplicates_and_exposes_cursor(self) -> None:
+        now = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
+        with self.engine.begin() as connection:
+            run_id = create_import_run(
+                connection,
+                "XL",
+                "FILE_IMPORT",
+                "BASELINE",
+                source_filename="partial-baseline.xlsx",
+                cutoff_at=now,
+                parameters={"test": True},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_rows (run_id,account,data_scope,row_number,raw_identifier,normalized_identifier,"
+                    "row_state,row_json,errors_json) VALUES "
+                    "(:run_id,'XL','PRODUCTION',1,'sku-3m','sku-3m','VALID',CAST(:valid_row AS jsonb),'[]'::jsonb),"
+                    "(:run_id,'XL','PRODUCTION',2,'sku-dup','sku-dup','DUPLICATE','{}'::jsonb,'[]'::jsonb),"
+                    "(:run_id,'XL','PRODUCTION',3,'ean-prot','ean-prot','IDENTITY_UNRESOLVED','{\"classification\":\"UNCHECKABLE\"}'::jsonb,'[\"PROTECTED_FACTORY_MATCH\"]'::jsonb),"
+                    "(:run_id,'XL','PRODUCTION',4,'ean-err','ean-err','ERROR','{}'::jsonb,'[\"OTTO_STATUS_TIMEOUT\"]'::jsonb)"
+                ),
+                {
+                    "run_id": run_id,
+                    "valid_row": '{"sku":"sku-3m","confirmedSku":"sku-3m","classification":"EXACT_CODE",'
+                    '"ottoStatus":{"sku":"sku-3m","errors":[{"code":"602016 - Nonseller"}]}}',
+                },
+            )
+            connection.execute(
+                text("UPDATE import_runs SET run_state='PARTIAL',status='COMPLETED',finished_at=:now WHERE id=:id"),
+                {"now": now, "id": run_id},
+            )
+            confirmed = confirm_baseline(connection, account="XL", run_id=run_id, actor="operator-1", now=now)
+            self.assertEqual(confirmed["verifiedRows"], 1)
+            self.assertEqual(confirmed["skippedRows"], 3)
+            schedule = get_schedule(connection, account="XL")
+            self.assertEqual(schedule["lastSuccessfulCutoff"], now)
+            self.assertEqual(schedule["nextWindowFrom"], now - timedelta(seconds=172800))
+
+    def test_confirm_baseline_stamps_factory_coverage_and_marks_resolved_factory_complete(self) -> None:
+        now = datetime.now(timezone.utc)
+        run_id = self._make_verified_baseline(now=now)
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO restart_factories (account, id, name, status, data_scope, candidate_generation) "
+                    "VALUES ('XL', '499830', 'Sofamasteri_(TR)', 'UNKNOWN', 'PRODUCTION', 1)"
+                )
+            )
+            confirm_baseline(connection, account="XL", run_id=run_id, actor="operator-1", now=now)
+            row = connection.execute(
+                text(
+                    "SELECT status, coverage_confirmed_at, coverage_generation, candidate_generation, coverage_run_id "
+                    "FROM restart_factories WHERE account='XL' AND id='499830' AND data_scope='PRODUCTION'"
+                )
+            ).mappings().one()
+        self.assertEqual(row["status"], "COMPLETE")
+        self.assertIsNotNone(row["coverage_confirmed_at"])
+        self.assertEqual(row["coverage_generation"], row["candidate_generation"])
+        self.assertEqual(str(row["coverage_run_id"]), run_id)
+
 
 if __name__ == "__main__":
     unittest.main()

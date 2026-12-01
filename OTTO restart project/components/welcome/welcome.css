@@ -560,13 +560,13 @@
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #ff5636 0%, #ff7a35 100%);
+  background: linear-gradient(135deg, var(--color-accent) 0%, var(--color-glow, var(--color-accent-hover)) 100%);
   color: #ffffff;
   font-size: 13px;
   font-weight: 800;
   display: grid;
   place-items: center;
-  box-shadow: 0 3px 10px rgba(255, 86, 54, 0.35);
+  box-shadow: 0 3px 12px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.36);
 }
 
 .step-icon-wrap {
@@ -749,9 +749,9 @@
 }
 
 .ill-factory-icon.accent {
-  background: linear-gradient(135deg, #ff5636, #ff7a35);
+  background: linear-gradient(135deg, var(--color-accent), var(--color-glow, var(--color-accent-hover)));
   color: #fff;
-  box-shadow: 0 2px 6px rgba(255, 86, 54, 0.35);
+  box-shadow: 0 2px 8px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.35);
 }
 
 .ill-factory-info {
@@ -1116,8 +1116,8 @@
 }
 
 .slot-dot.pulse {
-  background: #ff5636;
-  box-shadow: 0 0 6px #ff5636;
+  background: var(--color-accent);
+  box-shadow: 0 0 8px var(--color-glow, var(--color-accent));
   animation: pulseSlot 1.8s infinite;
 }
 
@@ -1175,26 +1175,26 @@
 /* SECTION F: "Совет" (Tip Card) */
 .welcome-tip-card {
   position: relative;
-  background: linear-gradient(155deg, rgba(255, 86, 54, 0.1) 0%, rgba(24, 24, 27, 0.95) 100%);
-  border: 1px solid rgba(255, 86, 54, 0.38);
+  background: linear-gradient(155deg, var(--color-accent-soft) 0%, var(--color-paper-2) 100%);
+  border: 1px solid var(--color-accent-border);
   border-radius: 18px;
   padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2), 0 0 0 1px rgba(255, 86, 54, 0.12);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24), 0 0 16px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.12);
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .restart-app[data-theme="light"] .welcome-tip-card {
-  background: linear-gradient(155deg, #fff7ed 0%, #fef3c7 100%);
-  border-color: rgba(184, 106, 47, 0.4);
-  box-shadow: 0 8px 24px rgba(54, 39, 26, 0.08);
+  background: linear-gradient(155deg, var(--color-accent-soft) 0%, var(--color-accent-light) 100%);
+  border-color: var(--color-accent-border);
+  box-shadow: 0 8px 24px rgba(239, 68, 68, 0.08);
 }
 
 .welcome-tip-card:hover {
-  border-color: rgba(255, 86, 54, 0.6);
-  box-shadow: 0 12px 34px rgba(255, 86, 54, 0.18);
+  border-color: var(--color-accent);
+  box-shadow: 0 12px 34px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.20);
 }
 
 .tip-card-header {
@@ -1213,12 +1213,12 @@
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: linear-gradient(135deg, #ff5636 0%, #ff7a35 100%);
+  background: linear-gradient(135deg, var(--color-accent) 0%, var(--color-glow, var(--color-accent-hover)) 100%);
   color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 3px 10px rgba(255, 86, 54, 0.4);
+  box-shadow: 0 3px 12px rgba(var(--accent-glow-rgb, 255, 90, 54), 0.4);
 }
 
 .tip-header-title {

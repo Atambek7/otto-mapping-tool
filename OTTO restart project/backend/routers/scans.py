@@ -184,8 +184,14 @@ def get_scan_candidates(
     account: str = Query(..., pattern="^(JV|XL)$"),
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=500, alias="pageSize"),
+    only_candidates: bool = Query(False, alias="onlyCandidates"),
 ) -> dict[str, Any]:
     offset = (page - 1) * page_size
+    candidate_filter = (
+        "AND (obs.classification IN ('EXACT_CODE', 'TITLE_ONLY') OR ce.id IS NOT NULL) "
+        if only_candidates
+        else ""
+    )
     with request.app.state.database_engine.connect() as connection:
         run_exists = connection.execute(
             text("SELECT 1 FROM import_runs WHERE id=:run_id AND account=:account AND data_scope='PRODUCTION'"),
@@ -193,13 +199,20 @@ def get_scan_candidates(
         ).scalar_one_or_none()
         if run_exists is None:
             raise HTTPException(status_code=404, detail={"code": "SCAN_NOT_FOUND", "message": "Discovery run was not found."})
-        total = connection.execute(
+        counts_row = connection.execute(
             text(
-                "SELECT COUNT(*) FROM otto_status_observations "
-                "WHERE run_id=:run_id AND account=:account AND data_scope='PRODUCTION'"
+                "SELECT COUNT(*) AS filtered_total, "
+                "COUNT(*) FILTER (WHERE obs.classification IN ('EXACT_CODE', 'TITLE_ONLY') OR ce.id IS NOT NULL) AS candidate_total "
+                "FROM otto_status_observations obs "
+                "LEFT JOIN candidate_episodes ce ON ce.last_observation_id=obs.id "
+                "AND ce.account=obs.account AND ce.data_scope=obs.data_scope "
+                "WHERE obs.run_id=:run_id AND obs.account=:account AND obs.data_scope='PRODUCTION' "
+                f"{candidate_filter}"
             ),
             {"run_id": run_id, "account": account},
-        ).scalar_one()
+        ).mappings().one()
+        total = int(counts_row["filtered_total"] or 0)
+        candidate_total = int(counts_row["candidate_total"] or 0)
         rows = connection.execute(
             text(
                 "SELECT obs.requested_sku, obs.classification, obs.period, "
@@ -213,7 +226,10 @@ def get_scan_candidates(
                 "LEFT JOIN source_products sp ON sp.id=ce.source_product_id "
                 "AND sp.account=ce.account AND sp.data_scope=ce.data_scope "
                 "WHERE obs.run_id=:run_id AND obs.account=:account AND obs.data_scope='PRODUCTION' "
-                "ORDER BY obs.sequence_no, obs.requested_sku LIMIT :limit OFFSET :offset"
+                f"{candidate_filter}"
+                "ORDER BY CASE WHEN obs.classification IN ('EXACT_CODE', 'TITLE_ONLY') THEN 0 "
+                "WHEN ce.id IS NOT NULL THEN 1 ELSE 2 END, obs.sequence_no, obs.requested_sku "
+                "LIMIT :limit OFFSET :offset"
             ),
             {"run_id": run_id, "account": account, "limit": page_size, "offset": offset},
         ).mappings().all()
@@ -240,7 +256,9 @@ def get_scan_candidates(
         "count": len(rows),
         "page": page,
         "pageSize": page_size,
-        "totalPages": (int(total) + page_size - 1) // page_size,
+        "totalPages": max(1, (total + page_size - 1) // page_size) if total else 0,
+        "totalCount": total,
+        "candidateCount": candidate_total,
     }
 
 
