@@ -71,8 +71,18 @@ def get_category_group_for_category(cat_id_or_name: Any) -> Optional[Dict[str, A
     return get_category_group(group_id)
 
 
+BULLET_POINT_ATTR_NAMES: tuple[str, ...] = (
+    "Bullet Point 1",
+    "Bullet Point 2",
+    "Bullet Point 3",
+    "Bullet Point 4",
+    "Bullet Point 5",
+)
+BULLET_POINT_ATTR_SET: Set[str] = {name.casefold() for name in BULLET_POINT_ATTR_NAMES}
+
 UNIVERSAL_ALLOWED_ATTRIBUTES: Set[str] = {
     "Marke",
+    *BULLET_POINT_ATTR_NAMES,
 }
 
 _LIGHTING_CAPABLE_GROUP_TOKENS = (
@@ -326,17 +336,18 @@ def get_category_schema_attributes(cat_id_or_name: Any) -> List[Dict[str, Any]]:
             "type": a.get("type"), "unit": a.get("unit"), "attributeId": a.get("attributeId", name),
         })
 
-    # Add universal Marke if not yet present in the group schema
-    for u in sorted(UNIVERSAL_ALLOWED_ATTRIBUTES):
+    # Add universal Marke and Bullet Point 1..5 if not yet present in the group schema
+    for u in ("Marke", *BULLET_POINT_ATTR_NAMES):
         if u not in seen:
             seen.add(u)
+            is_bullet = u.casefold() in BULLET_POINT_ATTR_SET
             results.append({
                 "name": u,
                 "required": u == "Marke",
-                "recommended": False,
+                "recommended": is_bullet,
                 "legal": False,
-                "relevance": "HIGH" if u == "Marke" else None,
-                "attributeGroup": None,
+                "relevance": "HIGH" if (u == "Marke" or is_bullet) else None,
+                "attributeGroup": "Bullet Points" if is_bullet else None,
                 "type": "STRING",
                 "allowedValues": None,
             })

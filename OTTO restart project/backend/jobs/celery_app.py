@@ -20,6 +20,7 @@ class CeleryConfigurationError(RuntimeError):
 
 DISPATCH_OUTBOX_TASK = "ottorestart.dispatch_outbox"
 DISCOVERY_SCHEDULE_TASK = "ottorestart.discovery_schedule_tick"
+MEDIA_CLEANUP_TASK = "ottorestart.daily_media_cleanup"
 
 
 def _enabled(environment: Mapping[str, str]) -> bool:
@@ -146,7 +147,11 @@ def create_celery_app(
                 "ottorestart-weekly-discovery-tick": {
                     "task": DISCOVERY_SCHEDULE_TASK,
                     "schedule": timedelta(minutes=1),
-                }
+                },
+                "ottorestart-daily-media-cleanup": {
+                    "task": MEDIA_CLEANUP_TASK,
+                    "schedule": timedelta(hours=24),
+                },
             }
             if schedule_enabled
             else {}
@@ -238,6 +243,29 @@ def create_celery_app(
 
         enqueue_due_scans(engine_provider())
 
+    @celery_app.task(
+        name=MEDIA_CLEANUP_TASK,
+        shared=False,
+        ignore_result=True,
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
+    def daily_media_cleanup() -> None:
+        import logging
+        from runtime_mode import RuntimeConfig
+        from services.maintenance_service import prune_orphaned_media_files
+
+        cfg = RuntimeConfig.from_environment(environment)
+        with engine_provider().begin() as conn:
+            report = prune_orphaned_media_files(
+                conn,
+                media_dir=getattr(cfg, "media_storage_dir", "/app/storage/media"),
+                min_age_hours=48,
+                published_retention_days=7,
+                dry_run=False,
+            )
+        logging.getLogger(__name__).info("Daily media cleanup completed: %s", report)
+
     return celery_app
 
 
@@ -246,6 +274,7 @@ def _load_runtime_app():
         return None
     if not os.environ.get("OTTORESTART_DATABASE_URL", "").strip():
         raise CeleryConfigurationError("OTTORESTART_DATABASE_URL is required for the worker.")
+    from celery.signals import worker_process_init
     from sqlalchemy import create_engine
     from migration_runner import check_schema_head
 
@@ -263,6 +292,14 @@ def _load_runtime_app():
     except Exception:
         engine.dispose()
         raise CeleryConfigurationError("The worker database schema is not ready.") from None
+    # Close the parent process's pooled connection before Celery forks worker
+    # processes so forked children never share a live psycopg socket.
+    engine.dispose()
+
+    def _dispose_inherited_pool(**_kwargs) -> None:
+        engine.dispose()
+
+    worker_process_init.connect(_dispose_inherited_pool, weak=False)
     return celery_app
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.engine import URL, make_url
 
 from migration_runner import upgrade
 from services.discovery_service import StatusResponseInput, create_import_run, stage_status_responses
+from services.event_history_service import classify_event_tone, is_important_event, list_production_events
 from services.library_service import LibraryQueryError, list_links, lookup_aftercool
 from services.otto_status_service import CODE_3M
 
@@ -311,4 +312,150 @@ class LibraryServicePostgresTests(unittest.TestCase):
         with self.engine.connect() as connection:
             with self.assertRaisesRegex(LibraryQueryError, "selector"):
                 lookup_aftercool(connection, account="XL")
+
+    def test_production_event_history_enriches_context_and_filters_by_tone_and_product(self) -> None:
+        product = self._create_product(7)
+        episode_id = self._create_candidate(product, 7)
+        self._link_product(product, episode_id, 7, online=True)
+        batch_id = str(uuid.uuid4())
+        legacy_id = str(uuid.uuid4())
+
+        with self.engine.begin() as connection:
+            op_id = str(
+                connection.execute(
+                    text("SELECT id::text FROM restart_operations WHERE source_product_id = :sp LIMIT 1"),
+                    {"sp": product["sourceId"]},
+                ).scalar_one()
+            )
+            connection.execute(text("""
+                INSERT INTO restart_batches (
+                    id, account, period, name, status, item_count, data_scope,
+                    local_start_date, daily_time, timezone_name, scheduled_start_at, total_days, created_by
+                )
+                VALUES (
+                    :id, 'XL', '3M', 'Library Batch #7', 'ACTIVE', 1, 'PRODUCTION',
+                    CURRENT_DATE, '08:00:00', 'Europe/Berlin', CURRENT_TIMESTAMP, 1, 'test'
+                )
+            """), {"id": batch_id})
+
+            events_to_insert = [
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "OTTO_PUBLICATION_CONFIRMED", "RESTART_OPERATION", op_id,
+                    "Product processing and target SKU ONLINE were both confirmed",
+                    {"actor": "system:otto-online-confirmation", "targetSku": product["newEan"], "published": True},
+                ),
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "RESTART_QC_COMPLETED", "RESTART_OPERATION", op_id,
+                    "Deterministic QC recorded: BLOCKED",
+                    {"actor": "Atambek", "decision": "BLOCKED", "issueCodes": ["OTTO_PACKAGE_ATTRIBUTES_MISMATCH"]},
+                ),
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "OTTO_AVAILABILITY_RESULT_RECORDED", "RESTART_OPERATION", op_id,
+                    "One-SKU OTTO availability result recorded",
+                    {"actor": "system:otto-availability", "action": "QUANTITY", "status": "RETRY_WAIT", "errorCode": "OTTO_SKU_NOT_INDEXED"},
+                ),
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "PORTAL_MEDIA_IMPORTED", "SOURCE_PRODUCT", product["sourceId"],
+                    f"Imported 5 OTTO Partner Connect image URL(s) for {product['sourceEan']}",
+                    {"actor": "Atambek", "count": 5, "ean": product["sourceEan"]},
+                ),
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "DRIP_BATCH_STARTED", "RESTART_BATCH", batch_id,
+                    "Drip Feed batch started",
+                    {"actor": "Atambek"},
+                ),
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "EAN_POOL_IMPORTED", "EAN_POOL", "2026-11-06T11:28:37+00:00",
+                    "Добавлено EAN в пул: 20",
+                    {"count": 20, "status": "AVAILABLE"},
+                ),
+                (
+                    str(uuid.uuid4()), "XL", "PRODUCTION",
+                    "OTTO_AVAILABILITY_DISPATCH_CLAIMED", "RESTART_OPERATION", op_id,
+                    "Availability dispatch fence committed before network I/O",
+                    {"actor": "system:otto-availability", "action": "QUANTITY"},
+                ),
+                (
+                    legacy_id, "XL", "LEGACY_UNVERIFIED",
+                    "OTTO_PUBLICATION_CONFIRMED", "RESTART_OPERATION", op_id,
+                    "Legacy event must stay isolated",
+                    {"actor": "legacy"},
+                ),
+                (
+                    str(uuid.uuid4()), "JV", "PRODUCTION",
+                    "AI_MODEL_UPDATED", "AI_SETTINGS", "JV",
+                    "JV-only settings event",
+                    {"actor": "Atambek", "presetId": "gpt-6-luna:medium"},
+                ),
+            ]
+            for eid, acc, scope, etype, ent_type, ent_id, summary, meta in events_to_insert:
+                connection.execute(text("""
+                    INSERT INTO restart_events (id, account, data_scope, event_type, entity_type, entity_id, summary, metadata_json)
+                    VALUES (:id, :account, :scope, :etype, :ent_type, :ent_id, :summary, CAST(:meta AS jsonb))
+                """), {
+                    "id": eid, "account": acc, "scope": scope, "etype": etype,
+                    "ent_type": ent_type, "ent_id": ent_id, "summary": summary,
+                    "meta": __import__("json").dumps(meta),
+                })
+
+        self.assertEqual(classify_event_tone("RESTART_QC_COMPLETED", "PASSED_AUTO", {}), "success")
+        self.assertEqual(classify_event_tone("RESTART_QC_COMPLETED", "MANUAL_REQUIRED", {}), "progress")
+        self.assertEqual(classify_event_tone("OTTO_PROCESSING_RESULT", "", {"result": "FAILED"}), "error")
+
+        with self.engine.connect() as connection:
+            all_xl = list_production_events(connection, account="XL", page=1, page_size=50)
+            self.assertTrue(all(item["id"] != legacy_id for item in all_xl["items"]))
+            self.assertTrue(all(item["account"] == "XL" for item in all_xl["items"]))
+            for item in all_xl["items"]:
+                self.assertEqual(item["tone"], classify_event_tone(item["eventType"], item["summary"], item["metadata"]))
+
+            online_items = [item for item in all_xl["items"] if item["eventType"] == "OTTO_PUBLICATION_CONFIRMED"]
+            self.assertEqual(len(online_items), 1)
+            self.assertEqual(online_items[0]["context"]["productTitle"], "Library product 7")
+            self.assertEqual(online_items[0]["context"]["sourceEan"], product["sourceEan"])
+            self.assertEqual(online_items[0]["context"]["newEan"], product["newEan"])
+            self.assertEqual(online_items[0]["context"]["factoryName"], "Library Factory")
+
+            for tone_name, expected_type in (
+                ("error", "RESTART_QC_COMPLETED"),
+                ("progress", "OTTO_AVAILABILITY_RESULT_RECORDED"),
+                ("info", "PORTAL_MEDIA_IMPORTED"),
+                ("settings", "DRIP_BATCH_STARTED"),
+            ):
+                filtered = list_production_events(connection, account="XL", tone=tone_name, page=1, page_size=50)
+                self.assertEqual(filtered["page"]["totalItems"], len(filtered["items"]))
+                self.assertTrue(any(item["eventType"] == expected_type for item in filtered["items"]))
+                self.assertTrue(all(item["tone"] == tone_name for item in filtered["items"]))
+
+            by_title = list_production_events(connection, account="XL", query="Library product 7", page=1, page_size=50)
+            self.assertGreaterEqual(by_title["page"]["totalItems"], 4)
+
+            by_batch = list_production_events(connection, account="XL", query="Library Batch #7", page=1, page_size=50)
+            self.assertEqual(by_batch["page"]["totalItems"], 1)
+            self.assertEqual(by_batch["items"][0]["context"]["batchName"], "Library Batch #7")
+
+            important_xl = list_production_events(connection, account="XL", view="important", page=1, page_size=50)
+            important_types = {item["eventType"] for item in important_xl["items"]}
+            self.assertIn("OTTO_PUBLICATION_CONFIRMED", important_types)
+            self.assertIn("RESTART_QC_COMPLETED", important_types)
+            self.assertIn("DRIP_BATCH_STARTED", important_types)
+            self.assertIn("EAN_POOL_IMPORTED", important_types)
+            self.assertNotIn("OTTO_AVAILABILITY_DISPATCH_CLAIMED", important_types)
+            self.assertNotIn("PORTAL_MEDIA_IMPORTED", important_types)
+            self.assertEqual(important_xl["summary"]["allCount"], all_xl["page"]["totalItems"])
+            self.assertEqual(important_xl["summary"]["importantCount"], important_xl["page"]["totalItems"])
+            self.assertEqual(
+                sum(important_xl["summary"]["toneCounts"][k] for k in ("success", "error", "progress", "info", "settings")),
+                important_xl["summary"]["toneCounts"]["all"],
+            )
+            self.assertEqual(online_items[0]["context"]["candidateEpisodeId"], episode_id)
+            self.assertFalse(is_important_event("PORTAL_MEDIA_IMPORTED", "", {}))
+            self.assertFalse(is_important_event("OTTO_AVAILABILITY_DISPATCH_CLAIMED", "", {}))
+            self.assertTrue(is_important_event("OTTO_PUBLICATION_CONFIRMED", "", {}))
 

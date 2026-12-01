@@ -154,6 +154,8 @@ class ProductReadDTO(ContractModel):
     current_revision_number: int | None = Field(alias="currentRevisionNumber")
     target_sku: str | None = Field(alias="targetSku")
     new_ean: str | None = Field(alias="newEan")
+    online_marketplace_status: str | None = Field(default=None, alias="onlineMarketplaceStatus")
+    otto_shop_url: str | None = Field(default=None, alias="ottoShopUrl")
     title: str | None
     source_title: str | None = Field(default=None, alias="sourceTitle")
     draft_title: str | None = Field(default=None, alias="draftTitle")
@@ -174,11 +176,15 @@ class ProductReadDTO(ContractModel):
     error_titles: list[str] = Field(default_factory=list, alias="errorTitles")
     last_modified: datetime | None = Field(default=None, alias="lastModified")
     last_checked_at: datetime | None = Field(alias="lastCheckedAt")
+    first_detected_at: datetime | None = Field(default=None, alias="firstDetectedAt")
+    seen_at: datetime | None = Field(default=None, alias="seenAt")
+    is_new: bool = Field(default=False, alias="isNew")
+    operator_actions: dict[str, dict[str, str]] = Field(default_factory=dict, alias="operatorActions")
 
 
 class ProductPageDTO(ContractModel):
     page: int = Field(ge=1)
-    page_size: int = Field(alias="pageSize", ge=1, le=200)
+    page_size: int = Field(alias="pageSize", ge=1, le=1000)
     total: int = Field(ge=0)
     total_pages: int = Field(alias="totalPages", ge=0)
 
@@ -192,6 +198,7 @@ class ProductCatalogMetricsDTO(ContractModel):
     count_12m: int = Field(alias="count12m", ge=0)
     status_counts: dict[str, int] = Field(alias="statusCounts")
     over_70_count: int = Field(default=0, alias="over70Count", ge=0)
+    new_count: int = Field(default=0, alias="newCount", ge=0)
     categories: list[str] = Field(default_factory=list)
 
 

@@ -451,3 +451,38 @@ test("Drip Feed preview and controls use account scope, CSRF, and idempotency wi
   assert.equal(calls[4].init.headers.get("Idempotency-Key"), "drip-start-0001");
   assert.equal(calls.every((call) => !call.url.pathname.includes("/products/")), true);
 });
+
+test("updateAiModel sends PUT /settings/ai with account scope and CSRF", async (t) => {
+  const { RestartApiClient, cleanup } = loadApiClient();
+  t.after(cleanup);
+  const calls = [];
+  const client = new RestartApiClient({
+    csrfToken: () => "offline-csrf",
+    fetchImpl: async (input, init) => {
+      calls.push({ url: new URL(String(input)), init });
+      return new Response(
+        JSON.stringify({
+          account: "XL",
+          enabled: true,
+          configured: true,
+          available: true,
+          state: "READY",
+          model: "gpt-6-luna",
+          reasoningEffort: "medium",
+          presetId: "gpt-6-luna:medium",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  const status = await client.updateAiModel("XL", "gpt-6-luna:medium");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url.pathname, "/restart/api/backend/settings/ai");
+  assert.equal(calls[0].url.searchParams.get("account"), "XL");
+  assert.equal(calls[0].init.method, "PUT");
+  assert.equal(calls[0].init.headers.get("X-CSRF-Token"), "offline-csrf");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { account: "XL", presetId: "gpt-6-luna:medium" });
+  assert.equal(status.model, "gpt-6-luna");
+  assert.equal(status.reasoningEffort, "medium");
+});

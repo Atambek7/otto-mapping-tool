@@ -36,7 +36,8 @@ def process_candidate_enrichment(
             text(
                 "SELECT ce.id::text AS id, ce.account, ce.observed_sku, ce.period, ce.episode_state, "
                 "ce.source_product_id::text AS source_product_id, ce.last_observation_id::text AS last_observation_id, "
-                "obs.id::text AS observation_id, obs.run_id::text AS run_id, obs.response_json, run.run_mode "
+                "obs.id::text AS observation_id, obs.run_id::text AS run_id, obs.response_json, "
+                "run.run_mode, run.run_type, run.run_state "
                 "FROM candidate_episodes ce "
                 "JOIN otto_status_observations obs ON obs.id=ce.last_observation_id "
                 "AND obs.account=ce.account AND obs.data_scope=ce.data_scope "
@@ -126,6 +127,7 @@ def process_candidate_enrichment(
         _set_routing_failure(engine, account, episode_id, code, state=state)
         return {"state": state, "code": code}
 
+    routed_result: dict[str, Any] | None = None
     with engine.begin() as connection:
         current = connection.execute(
             text(
@@ -244,8 +246,16 @@ def process_candidate_enrichment(
                 account=account,
                 factory_id=str(factory_id),
                 factory_name=outcome["source_record"].get("factory_name"),
+                preserve_coverage_if_synced=(
+                    episode.get("run_type") == "INCREMENTAL_SCAN" and episode.get("run_state") == "SUCCEEDED"
+                ),
             )
-        return {"state": "ROUTED", "sourceProductId": source_product_id, "sourceType": outcome["source_type"]}
+        routed_result = {"state": "ROUTED", "sourceProductId": source_product_id, "sourceType": outcome["source_type"]}
+
+    from services.product_catalog_service import invalidate_product_catalog_metrics_cache
+
+    invalidate_product_catalog_metrics_cache(account)
+    return routed_result
 
 
 def _set_routing_failure(engine: Engine, account: str, episode_id: str, code: str, *, state: str) -> None:
@@ -285,7 +295,8 @@ def _refresh_import_run_summary(connection, *, account: str, run_id: str) -> Non
         text(
             "UPDATE import_runs SET run_state=:state, status='COMPLETED', processed_count=:processed, "
             "afterbuy_count=:afterbuy, direct_otto_count=:direct, skipped_count=:skipped, error_count=:errors, "
-            "summary_json=CAST(:summary AS jsonb), coverage_json=coverage_json || CAST(:summary AS jsonb), "
+            "summary_json=COALESCE(summary_json,'{}'::jsonb) || CAST(:summary AS jsonb), "
+            "coverage_json=coverage_json || CAST(:summary AS jsonb), "
             "finished_at=COALESCE(finished_at,CURRENT_TIMESTAMP) WHERE id=:run_id AND account=:account "
             "AND data_scope='PRODUCTION' AND run_type='FILE_IMPORT'"
         ),

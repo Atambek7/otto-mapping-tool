@@ -191,7 +191,7 @@ class DiscoveryScanPostgresTests(unittest.TestCase):
         self.assertTrue(run["coverage_json"]["cursorPromoted"])
         self.assertEqual(client.filters["fromDate"], accepted["windowFrom"])
         self.assertNotIn("marketPlaceStatus", client.filters)
-        self.assertEqual(client.max_pages, 100)
+        self.assertEqual(client.max_pages, 200)
         with self.engine.connect() as connection:
             cursor = connection.execute(
                 text("SELECT last_successful_cutoff,last_successful_run_id FROM discovery_cursors WHERE account='XL' AND data_scope='PRODUCTION'")
@@ -415,6 +415,167 @@ class DiscoveryScanPostgresTests(unittest.TestCase):
             cursor_count = connection.execute(text("SELECT COUNT(*) FROM discovery_cursors WHERE account='XL' AND last_successful_cutoff IS NOT NULL")).scalar_one()
         self.assertEqual(open_count, 2)
         self.assertEqual(cursor_count, 0)
+
+    def test_live_online_without_errors_key_classifies_none_and_closes_episode(self):
+        with self.engine.begin() as connection:
+            baseline_id = create_import_run(connection, "XL", "FILE_IMPORT", "BASELINE")
+            stage_status_responses(
+                connection,
+                "XL",
+                baseline_id,
+                [StatusResponseInput("closed-sku", 200, _status("closed-sku", restricted=True))],
+            )
+            apply_staged_run(connection, "XL", baseline_id)
+
+        now = datetime(2026, 11, 3, 12, tzinfo=timezone.utc)
+        accepted = self._create_scan(from_date=now - timedelta(days=1), now=now)
+        live_online = {
+            "sku": "closed-sku",
+            "moin": "M2DV9TYNVF",
+            "status": "ONLINE",
+            "lastModified": "2026-11-03T11:30:00Z",
+        }
+        client = FakeOttoClient(pages=[[live_online, _status("new-3m-sku", restricted=True)]])
+        job, executor = self._execute_scan(accepted, client)
+        executor(job)
+
+        run = self._run_row(accepted["runId"])
+        self.assertEqual(run["run_state"], "SUCCEEDED")
+        self.assertEqual(run["coverage_json"]["closed"], 1)
+        self.assertEqual(run["coverage_json"]["opened"], 1)
+        self.assertEqual(run["coverage_json"]["uncheckable"], 0)
+        self.assertTrue(run["coverage_json"]["cursorPromoted"])
+        with self.engine.connect() as connection:
+            closed_state = connection.execute(
+                text(
+                    "SELECT episode_state FROM candidate_episodes "
+                    "WHERE account='XL' AND observed_sku='closed-sku' AND data_scope='PRODUCTION'"
+                )
+            ).scalar_one()
+        self.assertEqual(closed_state, "CLOSED")
+
+    def test_large_batched_scan_does_not_exhaust_locks_and_resumes_without_refetching(self):
+        now = datetime(2026, 11, 3, 12, tzinfo=timezone.utc)
+        accepted = self._create_scan(from_date=now - timedelta(days=1), now=now)
+        # Exceed PostgreSQL default cluster lock slots (~6400) if per-SKU locks were held in one tx.
+        pages = [
+            [{"sku": f"ok-{idx:05d}", "status": "ONLINE" if idx % 2 else "INACTIVE", "lastModified": "2026-11-03T10:00:00Z"}
+             for idx in range(base, base + 1000)]
+            for base in range(0, 7000, 1000)
+        ]
+        pages.append([_status(f"cand-{idx:03d}", restricted=True) for idx in range(50)])
+        client = FakeOttoClient(pages=pages)
+        job, executor = self._execute_scan(accepted, client)
+        executor(job)
+
+        run = self._run_row(accepted["runId"])
+        self.assertEqual(run["run_state"], "SUCCEEDED")
+        self.assertEqual(run["total_rows"], 7050)
+        self.assertEqual(run["coverage_json"]["opened"], 50)
+        self.assertEqual(run["coverage_json"]["no_open_episode"], 7000)
+        self.assertNotIn("_applyFactoryBefore", run["coverage_json"])
+        self.assertTrue(run["coverage_json"]["cursorPromoted"])
+
+        # Simulate a retryable apply crash after FETCH_COMPLETE: worker must NOT re-hit OTTO API.
+        second = self._create_scan(
+            from_date=datetime.fromisoformat(accepted["cutoffAt"].replace("Z", "+00:00")) - timedelta(seconds=OVERLAP_SECONDS),
+            now=now + timedelta(days=1),
+        )
+        with self.engine.begin() as connection:
+            stage_status_responses(
+                connection,
+                "XL",
+                second["runId"],
+                [StatusResponseInput("staged-cand", 200, _status("staged-cand", restricted=True))],
+            )
+            connection.execute(
+                text(
+                    "UPDATE import_runs SET run_state='APPLYING', "
+                    "coverage_json=coverage_json || CAST(:patch AS jsonb) WHERE id=:run_id"
+                ),
+                {"run_id": second["runId"], "patch": '{"pageState":"FETCH_COMPLETE","pagesCompleted":1}'},
+            )
+
+        class FailIfFetchedClient(FakeOttoClient):
+            def iter_marketplace_status_pages(self, filters, *, max_pages):
+                raise AssertionError("OTTO API must not be called when FETCH_COMPLETE is already staged.")
+
+        job2, exec2 = self._execute_scan(second, FailIfFetchedClient())
+        exec2(job2)
+        run2 = self._run_row(second["runId"])
+        self.assertEqual(run2["run_state"], "SUCCEEDED")
+        self.assertEqual(run2["coverage_json"]["opened"], 1)
+        self.assertTrue(run2["coverage_json"]["cursorPromoted"])
+
+    def test_identity_conflict_isolates_single_sku_without_losing_valid_skus(self):
+        source_id = str(uuid.uuid4())
+        with self.engine.begin() as connection:
+            baseline_id = create_import_run(connection, "XL", "FILE_IMPORT", "BASELINE")
+            connection.execute(
+                text(
+                    "INSERT INTO source_products (id,account,data_scope,source_type,aftercool_product_id,aftercool_ean,"
+                    "factory_id,factory_name,original_title) VALUES (:id,'XL','PRODUCTION','AFTERCOOL',"
+                    "'src-conflict','4069424000099','fac-conflict','Factory Conflict','Conflict Product')"
+                ),
+                {"id": source_id},
+            )
+            stage_status_responses(
+                connection,
+                "XL",
+                baseline_id,
+                [StatusResponseInput("conflict-sku", 200, _status("conflict-sku", restricted=True), source_id, "4069424000099")],
+            )
+            apply_staged_run(connection, "XL", baseline_id)
+            # Introduce a mismatch between source_products.aftercool_ean and episode.confirmed_ean.
+            connection.execute(
+                text("UPDATE source_products SET aftercool_ean='4069424000000' WHERE id=:id"),
+                {"id": source_id},
+            )
+
+        now = datetime.now(timezone.utc)
+        accepted = self._create_scan(from_date=now - timedelta(days=1), now=now)
+        client = FakeOttoClient(pages=[[
+            _status("conflict-sku", restricted=True, last_modified="2026-11-04T10:00:00Z"),
+            _status("valid-sibling-sku", restricted=True, last_modified="2026-11-04T10:00:00Z"),
+        ]])
+        job, executor = self._execute_scan(accepted, client)
+        executor(job)
+
+        run = self._run_row(accepted["runId"])
+        self.assertEqual(run["run_state"], "SUCCEEDED")
+        self.assertEqual(run["coverage_json"]["identity_conflicts"], 1)
+        self.assertEqual(run["coverage_json"]["opened"], 1)
+        self.assertFalse(run["coverage_json"]["cursorPromoted"])
+        self.assertEqual(run["coverage_json"]["cursorBlockedBy"], ["identity_conflicts"])
+
+    def test_get_scan_candidates_filters_and_prioritizes_restrictions(self):
+        from types import SimpleNamespace
+        from routers.scans import get_scan_candidates
+
+        now = datetime(2026, 11, 3, 12, tzinfo=timezone.utc)
+        accepted = self._create_scan(from_date=now - timedelta(days=1), now=now)
+        client = FakeOttoClient(pages=[[
+            _status("none-first", restricted=False),
+            _status("cand-3m", restricted=True),
+            _status("none-last", restricted=False),
+        ]])
+        job, executor = self._execute_scan(accepted, client)
+        executor(job)
+
+        req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(database_engine=self.engine)))
+        body_cand = get_scan_candidates(
+            accepted["runId"], req, account="XL", page=1, page_size=100, only_candidates=True,
+        )
+        self.assertEqual([item["requestedSku"] for item in body_cand["items"]], ["cand-3m"])
+        self.assertEqual(body_cand["totalCount"], 1)
+        self.assertEqual(body_cand["candidateCount"], 1)
+
+        body_all = get_scan_candidates(
+            accepted["runId"], req, account="XL", page=1, page_size=100, only_candidates=False,
+        )
+        self.assertEqual(body_all["items"][0]["requestedSku"], "cand-3m")
+        self.assertEqual(body_all["totalCount"], 3)
+        self.assertEqual(body_all["candidateCount"], 1)
 
 
 if __name__ == "__main__":

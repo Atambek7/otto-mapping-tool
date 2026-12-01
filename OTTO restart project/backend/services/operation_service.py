@@ -532,6 +532,15 @@ def create_operation(
             "retry_id": retry_auth["id"] if retry_auth else None,
         },
     )
+    conn.execute(
+        text(
+            "UPDATE candidate_episodes "
+            "SET seen_at = COALESCE(seen_at, CURRENT_TIMESTAMP), "
+            "    seen_by = COALESCE(seen_by, :actor) "
+            "WHERE id = :episode_id AND account = :account AND data_scope = 'PRODUCTION' AND seen_at IS NULL"
+        ),
+        {"episode_id": episode_uuid, "account": account, "actor": actor[:200]},
+    )
     if retry_auth:
         _consume_authorization(conn, dict(retry_auth), operation_id)
     if review:

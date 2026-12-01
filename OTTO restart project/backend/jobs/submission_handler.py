@@ -18,9 +18,10 @@ from jobs.service import (
 from runtime_mode import RuntimeConfig, RuntimeMode
 from services.aftercool_lookup_service import AftercoolLookupService
 from services.otto_price_evidence import is_missing_otto_price_error
-from services.preparation_service import PreparationError, price_snapshot_from_sources
+from services.preparation_service import PreparationError, manual_price_snapshot, price_snapshot_from_sources
 from services.submission_service import (
     SubmissionError,
+    _is_manual_price_snapshot,
     begin_submission_attempt,
     claim_submission_dispatch,
     get_submission_attempt_for_job,
@@ -227,29 +228,51 @@ def create_submission_executor(
                     "ottoProductPayload": prepared["ottoProductPayload"],
                 }
             else:
-                try:
-                    current_snapshot = price_snapshot_from_sources(
-                        job.account, current_price, source_type=str(context.get("sourceType") or ""),
-                        aftercool_price_cents=aftercool_price_cents,
+                if _is_manual_price_snapshot(context.get("priceSnapshot")):
+                    manual_cents = int(context["priceSnapshot"]["targetPriceCents"])
+                    current_snapshot = manual_price_snapshot(
+                        manual_cents,
+                        otto_price_cents=context["priceSnapshot"].get("ottoStandardPriceCents") if type(context["priceSnapshot"].get("ottoStandardPriceCents")) is int else None,
+                        aftercool_price_cents=context["priceSnapshot"].get("aftercoolStartPriceCents") if type(context["priceSnapshot"].get("aftercoolStartPriceCents")) is int else None,
                     )
-                except PreparationError as error:
-                    reject_prepared(error.code)
-                    raise JobExecutionError(error.code, retryable=False) from None
-                if (
-                    any(
-                        current_snapshot.get(field) != context["priceSnapshot"].get(field)
-                        for field in (
-                            "currency", "ottoStandardPriceCents",
-                            "aftercoolStartPriceCents", "originalPriceCents", "selectedSource",
-                            "discountCents", "discountedPriceCents", "targetPriceCents",
-                            "targetFractionCents", "formula",
+                    if (
+                        any(
+                            current_snapshot.get(field) != context["priceSnapshot"].get(field)
+                            for field in (
+                                "currency", "originalPriceCents", "selectedSource",
+                                "discountCents", "discountedPriceCents", "targetPriceCents",
+                                "targetFractionCents", "formula",
+                            )
                         )
-                    )
-                    or current_snapshot["originalPriceCents"] != context["sourcePriceCents"]
-                    or current_snapshot["currency"] != context["sourcePriceCurrency"]
-                ):
-                    reject_prepared("SOURCE_PRICE_CHANGED")
-                    raise JobExecutionError("SOURCE_PRICE_CHANGED", retryable=False)
+                        or current_snapshot["originalPriceCents"] != context["sourcePriceCents"]
+                        or current_snapshot["currency"] != context["sourcePriceCurrency"]
+                    ):
+                        reject_prepared("SOURCE_PRICE_CHANGED")
+                        raise JobExecutionError("SOURCE_PRICE_CHANGED", retryable=False)
+                else:
+                    try:
+                        current_snapshot = price_snapshot_from_sources(
+                            job.account, current_price, source_type=str(context.get("sourceType") or ""),
+                            aftercool_price_cents=aftercool_price_cents,
+                        )
+                    except PreparationError as error:
+                        reject_prepared(error.code)
+                        raise JobExecutionError(error.code, retryable=False) from None
+                    if (
+                        any(
+                            current_snapshot.get(field) != context["priceSnapshot"].get(field)
+                            for field in (
+                                "currency", "ottoStandardPriceCents",
+                                "aftercoolStartPriceCents", "originalPriceCents", "selectedSource",
+                                "discountCents", "discountedPriceCents", "targetPriceCents",
+                                "targetFractionCents", "formula",
+                            )
+                        )
+                        or current_snapshot["originalPriceCents"] != context["sourcePriceCents"]
+                        or current_snapshot["currency"] != context["sourcePriceCurrency"]
+                    ):
+                        reject_prepared("SOURCE_PRICE_CHANGED")
+                        raise JobExecutionError("SOURCE_PRICE_CHANGED", retryable=False)
 
             if heartbeat_errors:
                 raise JobExecutionError(heartbeat_errors[0], retryable=True, retry_delay_seconds=60)

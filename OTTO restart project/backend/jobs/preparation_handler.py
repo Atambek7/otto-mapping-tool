@@ -1,11 +1,14 @@
 """Durable per-item preparation; external reads happen outside DB transactions."""
 from datetime import datetime, timezone
+import logging
 import os
 import threading
 import re
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+
+logger = logging.getLogger(__name__)
 from jobs.service import JobExecutionError, heartbeat_job
 from runtime_mode import RuntimeConfig, RuntimeMode
 from services.preparation_orchestrator import read_preparation_sources
@@ -36,16 +39,43 @@ def _pending(row, job):
     return row and row['status']=='PREPARING' and row['submission_state']=='NEVER_SUBMITTED' and int(row['preparation_generation'])==job.payload.get('generation')
 
 
-def _title_proposal(title, config, env):
-    if len(title) <= 70:
+def _title_proposal(
+    title,
+    config,
+    env,
+    *,
+    original_title=None,
+    category="",
+    product_description_obj=None,
+    attributes=None,
+    ai_preference=None,
+):
+    if (
+        len(title) <= 70
+        and original_title is not None
+        and title.strip().casefold() != original_title.strip().casefold()
+    ):
         return title
     if not config.openai_enabled:
         raise JobExecutionError('OPENAI_DISABLED', retryable=False)
     from integrations.openai_client import OpenAIResponsesClient, OpenAISettings
-    from services.ai_service import AISuggestionService, SuggestionContext
-    provider = OpenAIResponsesClient(OpenAISettings.from_environment(env), enabled=True)
+    from services.ai_model_settings import apply_ai_preference
+    from services.ai_service import AISuggestionService, SuggestionContext, build_otto_title_context_data
+    product_description, bullet_points, verified_facts = build_otto_title_context_data(
+        product_description_obj, extra_attributes=attributes
+    )
+    settings = apply_ai_preference(OpenAISettings.from_environment(env), ai_preference)
+    provider = OpenAIResponsesClient(settings, enabled=True)
     return AISuggestionService(provider, enabled=True).suggest(SuggestionContext(
-        source_title=title, verified_facts=(), taxonomy=(), attribute_candidates=())).title
+        source_title=title,
+        verified_facts=verified_facts,
+        taxonomy=(),
+        attribute_candidates=(),
+        product_description=product_description,
+        category=str(category or ""),
+        bullet_points=bullet_points,
+        allow_natural_german_rewrite=True,
+    )).title
 
 
 def create_preparation_executor(engine_provider, *, environment=None, source_reader=None, title_provider=None):
@@ -61,6 +91,7 @@ def create_preparation_executor(engine_provider, *, environment=None, source_rea
             raise JobExecutionError('PREPARATION_MODE_DISABLED', retryable=False)
         engine = engine_provider()
         with engine.begin() as conn:
+            from services.ai_model_settings import get_account_ai_preference
             row = _item(conn, job, lock=True)
             if not _pending(row, job) or row['batch_status'] in {'CANCELLED','COMPLETED'}:
                 return
@@ -72,6 +103,7 @@ def create_preparation_executor(engine_provider, *, environment=None, source_rea
             version = int(row['operation_version'])
             context = load_preparation_context(conn, account=job.account, operation_id=str(row['operation_id']), expected_version=version)
             edit = get_product_edit(conn, account=job.account, candidate_id=str(row['candidate_episode_id']))['edit']
+            ai_preference = get_account_ai_preference(conn, account=job.account)
         stop = threading.Event()
         lease_failed = threading.Event()
         def heartbeat():
@@ -98,9 +130,22 @@ def create_preparation_executor(engine_provider, *, environment=None, source_rea
                 elif isinstance(attrs,dict):
                     container['attributes']={k:v for k,v in attrs.items() if k.casefold() not in excluded}
             description = sources['otto_product'].get('productDescription') or {}
-            title = str(edit['title'] if edit else context.get('original_title') or description.get('productLine') or '')
+            original_title = str(context.get('original_title') or description.get('productLine') or '')
+            title = str(edit['title'] if edit else original_title)
             category = str(edit['category'] if edit else description.get('category') or context.get('category') or '')
-            proposed_title = propose_title(title, config, env)
+            if title_provider is None:
+                proposed_title = _title_proposal(
+                    title,
+                    config,
+                    env,
+                    original_title=original_title,
+                    category=category,
+                    product_description_obj=description,
+                    attributes=(edit['attributes'] if edit else None),
+                    ai_preference=ai_preference,
+                )
+            else:
+                proposed_title = propose_title(title, config, env)
             with engine.begin() as conn:
                 current = _item(conn, job, lock=True)
                 if not _pending(current, job) or current['batch_status']=='CANCELLED':
@@ -158,10 +203,14 @@ def create_preparation_executor(engine_provider, *, environment=None, source_rea
                 delay = min(86400, max(1, int(delay))) if delay is not None else 60
                 raise JobExecutionError(getattr(error, 'code', 'SOURCE_TEMPORARILY_UNAVAILABLE'),
                     retryable=True, retry_delay_seconds=delay) from None
+            logger.exception("Drip preparation failed for item %s", job.payload.get('itemId'))
+            err_code = _preparation_error_code(error)
+            err_detail = str(error).strip()[:280]
+            err_entry = {'code': err_code, 'message': f"{type(error).__name__}: {err_detail}" if err_detail else type(error).__name__}
             with engine.begin() as conn:
                 current = _item(conn, job, lock=True)
                 if _pending(current, job):
-                    _failure(conn, job, [_preparation_error_code(error)])
+                    _failure(conn, job, [err_entry])
         finally:
             stop.set()
             thread.join(timeout=2)
@@ -171,13 +220,20 @@ def create_preparation_executor(engine_provider, *, environment=None, source_rea
         except JobExecutionError as error:
             if error.retryable:
                 raise
+            logger.warning("Drip preparation job failed (%s) for item %s", error.code, (job.payload or {}).get('itemId'))
+            err_detail = str(error).strip()[:280]
+            err_entry = {'code': error.code, 'message': err_detail or error.code}
             with engine_provider().begin() as conn:
                 if _pending(_item(conn, job, lock=True), job):
-                    _failure(conn, job, [error.code])
+                    _failure(conn, job, [err_entry])
         except Exception as error:
+            logger.exception("Unexpected error in drip preparation for item %s", (job.payload or {}).get('itemId'))
+            err_code = _preparation_error_code(error)
+            err_detail = str(error).strip()[:280]
+            err_entry = {'code': err_code, 'message': f"{type(error).__name__}: {err_detail}" if err_detail else type(error).__name__}
             with engine_provider().begin() as conn:
                 if _pending(_item(conn, job, lock=True), job):
-                    _failure(conn, job, [_preparation_error_code(error)])
+                    _failure(conn, job, [err_entry])
     return execute
 
 

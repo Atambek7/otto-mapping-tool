@@ -73,6 +73,8 @@ class DiscoveryScheduleDTO(ContractModel):
     baseline_confirmed: bool = Field(alias="baselineConfirmed")
     baseline_run_id: str | None = Field(alias="baselineRunId")
     baseline_confirmed_at: datetime | None = Field(alias="baselineConfirmedAt")
+    last_successful_cutoff: datetime | None = Field(default=None, alias="lastSuccessfulCutoff")
+    next_window_from: datetime | None = Field(default=None, alias="nextWindowFrom")
     enabled: bool
     timezone: str
     weekday: int
@@ -104,3 +106,5 @@ class CandidateObservationListResponse(ContractModel):
     page: int
     page_size: int = Field(alias="pageSize")
     total_pages: int = Field(alias="totalPages")
+    total_count: int | None = Field(default=None, alias="totalCount")
+    candidate_count: int | None = Field(default=None, alias="candidateCount")

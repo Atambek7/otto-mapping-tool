@@ -7,7 +7,8 @@ import {
   SESSION_TTL_SECONDS,
   verifyLoginCredentials,
 } from "@/features/auth/session";
-import { hasAllowedOrigin } from "@/features/auth/csrf";
+import { hasAllowedOrigin, isSecureRequest } from "@/features/auth/csrf";
+import { extractClientIp, loginRateLimiter } from "@/features/auth/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,6 +32,26 @@ export async function POST(request: NextRequest) {
 
     const username = typeof body.username === "string" ? body.username.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
+    const clientIp = extractClientIp(request);
+    const limitStatus = loginRateLimiter.check(clientIp, username);
+    if (!limitStatus.allowed) {
+      return NextResponse.json(
+        {
+          code: "RATE_LIMITED",
+          message: "Слишком много неудачных попыток входа. Попробуйте позже.",
+          requestId: crypto.randomUUID(),
+          retryable: true,
+          details: { retryAfterSeconds: limitStatus.retryAfterSeconds },
+        },
+        {
+          status: 429,
+          headers: {
+            "Cache-Control": "no-store",
+            "Retry-After": String(limitStatus.retryAfterSeconds),
+          },
+        },
+      );
+    }
 
     let config: AuthConfig;
     try {
@@ -45,17 +66,19 @@ export async function POST(request: NextRequest) {
     const credentialsMatch = await verifyLoginCredentials(username, password, config);
 
     if (!credentialsMatch) {
+      loginRateLimiter.recordFailure(clientIp, username);
       // Artificial delay of 500ms to slow down brute force
       await new Promise((resolve) => setTimeout(resolve, 500));
       return NextResponse.json(
         { code: "INVALID_CREDENTIALS", message: "Неверный логин или пароль", requestId: crypto.randomUUID(), retryable: false, details: {} },
-        { status: 401 }
+        { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
 
+    loginRateLimiter.reset(clientIp, username);
     const token = await createSessionToken(username, SESSION_TTL_SECONDS);
 
-    const isSecure = request.nextUrl.protocol === "https:";
+    const isSecure = isSecureRequest(request);
 
     const response = NextResponse.json({
       ok: true,

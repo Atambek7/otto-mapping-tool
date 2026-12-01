@@ -17,7 +17,7 @@ import type { CatalogProductItem } from "@/features/catalogs/types";
 import { RestartApiClient } from "@/features/api/client";
 import type { RestartAccount, RestartDripPlanningPreview } from "@/features/api/types";
 import { isOttoRestartDemoMode } from "@/features/runtime-mode";
-import { useTranslation } from "@/features/i18n";
+import { useLocaleText, useTranslation } from "@/features/i18n";
 
 const restartApi = new RestartApiClient();
 
@@ -58,6 +58,7 @@ export function DripScheduleModal({
   onScheduleCreated,
 }: DripScheduleModalProps) {
   const { t } = useTranslation();
+  const { tr, locale } = useLocaleText();
   const resolvedFactoryName = factoryName || t("drip.defaultFactoryName");
   const { account } = useRestartAccount();
   const [daysInput, setDaysInput] = useState("7");
@@ -76,7 +77,7 @@ export function DripScheduleModal({
   const candidateIds = products.filter(isDripCandidate).map((p) => p.id);
   const selectionKey = JSON.stringify(allMatching && scopeFilters ? { filters: scopeFilters } : { candidateIds });
   const parsedDays = /^\d+$/.test(daysInput) ? Number(daysInput) : Number.NaN;
-  const isDaysValid = Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30;
+  const isDaysValid = Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 90;
   const days = isDaysValid ? parsedDays : 0;
   const safeDays = isDaysValid ? parsedDays : 1;
   const periodLabel = `${daysInput || "—"} ${durationUnit(days, {
@@ -114,13 +115,13 @@ export function DripScheduleModal({
   const count = demo ? totalProductsCount : currentServerPreview?.itemCount ?? 0;
   const averagePerDay = currentServerPreview?.averagePerDay ?? (isDaysValid ? count / days : 0);
   const firstRunAtLabel = currentServerPreview?.firstRunAt
-    ? new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short" }).format(new Date(currentServerPreview.firstRunAt))
+    ? new Intl.DateTimeFormat(locale, { timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short" }).format(new Date(currentServerPreview.firstRunAt))
     : "—";
   const distribution = useMemo(() => {
     if (!isDaysValid) return [];
-    if (!demo) return (currentServerPreview?.distribution ?? []).map((d) => ({ dayNum: d.dayNumber, count: d.count, dateFormatted: new Date(d.scheduledAt).toLocaleDateString("ru-RU", { timeZone: "Europe/Berlin", month: "short", day: "numeric" }) }));
+    if (!demo) return (currentServerPreview?.distribution ?? []).map((d) => ({ dayNum: d.dayNumber, count: d.count, dateFormatted: new Date(d.scheduledAt).toLocaleDateString(locale, { timeZone: "Europe/Berlin", month: "short", day: "numeric" }) }));
     return Array.from({ length: safeDays }, (_, i) => ({ dayNum: i + 1, count: Math.floor(count / safeDays) + (i < count % safeDays ? 1 : 0), dateFormatted: "" }));
-  }, [demo, currentServerPreview, isDaysValid, safeDays, count]);
+  }, [demo, currentServerPreview, isDaysValid, safeDays, count, locale]);
 
   const maxDayCount = useMemo(() => {
     return Math.max(...distribution.map((d) => d.count), 1);
@@ -146,7 +147,7 @@ export function DripScheduleModal({
     }
 
     try {
-      if (!currentServerPreview || !currentServerPreview.itemCount) throw new Error("Сначала дождитесь расчёта плана.");
+      if (!currentServerPreview || !currentServerPreview.itemCount) throw new Error(tr("Сначала дождитесь расчёта плана.", "Wait for plan preview to finish first."));
       const createBody = { ...body, previewHash: currentServerPreview.selectionHash };
       const signature = JSON.stringify({ account, createBody });
       if (submissionKey.current?.signature !== signature) submissionKey.current = { signature, key: `drip-plan-${crypto.randomUUID()}` };
@@ -155,7 +156,7 @@ export function DripScheduleModal({
       onClose();
       setIsSubmitting(false);
     } catch (err) {
-      setPreviewError(`Не удалось создать расписание: ${err instanceof Error ? err.message : String(err)}`);
+      setPreviewError(tr(`Не удалось создать расписание: ${err instanceof Error ? err.message : String(err)}`, `Failed to create schedule: ${err instanceof Error ? err.message : String(err)}`));
       setServerPreview(null);
       setServerPreviewKey("");
       setPreviewRefresh((value) => value + 1);
@@ -200,7 +201,7 @@ export function DripScheduleModal({
 
         {/* Modal Body */}
         <div className="drip-modal-body">
-          {!demo && scopeFilters && selectionCount === undefined ? <label className="drip-toggle-card"><input type="checkbox" checked={allMatching} disabled={isSubmitting} onChange={(event) => setAllMatching(event.target.checked)} /> Все подходящие товары по текущим фильтрам, включая другие страницы</label> : null}
+          {!demo && scopeFilters && selectionCount === undefined ? <label className="drip-toggle-card"><input type="checkbox" checked={allMatching} disabled={isSubmitting} onChange={(event) => setAllMatching(event.target.checked)} /> {tr("Все подходящие товары по текущим фильтрам, включая другие страницы", "All matching products across all pages under current filters")}</label> : null}
           {previewError ? <p role="alert">{previewError}</p> : null}
           {/* Section 1: Parameters (Days + Time) */}
           <div className="drip-card-block">
@@ -240,7 +241,7 @@ export function DripScheduleModal({
                   type="number"
                   inputMode="numeric"
                   min={1}
-                  max={30}
+                  max={90}
                   step={1}
                   value={daysInput}
                   aria-invalid={!isDaysValid}
@@ -327,13 +328,13 @@ export function DripScheduleModal({
                 </div>
               </div>
             </div>
-          </div> : <p className="drip-subtitle">{selectionCount !== undefined ? `Выбрано товаров: ${selectionCount}. Подходят для плана: ${count}. Остальные исключены по статусу, категории или состоянию операции.` : "Учитываются подходящие товары текущей страницы."} Категории распределяются по дням; для совпадающего исходного EAN в другом аккаунте применяется интервал безопасности.</p>}
+          </div> : <p className="drip-subtitle">{selectionCount !== undefined ? tr(`Выбрано товаров: ${selectionCount}. Подходят для плана: ${count}. Остальные исключены по статусу, категории или состоянию операции.`, `Selected products: ${selectionCount}. Eligible for plan: ${count}. Others excluded by status, category, or operation state.`) : tr("Учитываются подходящие товары текущей страницы.", "Eligible products on the current page are included.")} {tr("Категории распределяются по дням; для совпадающего исходного EAN в другом аккаунте применяется интервал безопасности.", "Categories are spread across days; a safety interval applies if the source EAN exists in the other account.")}</p>}
 
           {/* Section 3: Distribution Timeline & Rate */}
           <div className="drip-card-block">
             <div className="drip-card-header">
               <Layers size={15} className="text-amber-400" />
-              <span>Ежедневное распределение и разбивка по категориям</span>
+              <span>{tr("Ежедневное распределение и разбивка по категориям", "Daily distribution and category breakdown")}</span>
             </div>
 
             {/* Metrics Strip */}
@@ -341,31 +342,31 @@ export function DripScheduleModal({
               <div className="drip-kpi-item">
                 <span className="drip-kpi-label">{t("drip.totalProducts")}</span>
                 <strong className="drip-kpi-value text-orange">{count}</strong>
-                {!demo && currentServerPreview ? <small>Карточка: {currentServerPreview.readyCount} готово · {currentServerPreview.needsCorrectionCount} требует исправления; это не результат QC</small> : null}
+                {!demo && currentServerPreview ? <small>{tr(`Карточка: ${currentServerPreview.readyCount} готово · ${currentServerPreview.needsCorrectionCount} требует исправления; это не результат QC`, `Listings: ${currentServerPreview.readyCount} ready · ${currentServerPreview.needsCorrectionCount} need review; not a QC result`)}</small> : null}
               </div>
               <div className="drip-kpi-item">
                 <span className="drip-kpi-label">{t("drip.dailyAverage")}</span>
                 <strong className="drip-kpi-value text-emerald">
-                  {isDaysValid ? `~${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(averagePerDay)} ${t("drip.itemsPerDayUnit")}` : "—"}
+                  {isDaysValid ? `~${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(averagePerDay)} ${t("drip.itemsPerDayUnit")}` : "—"}
                 </strong>
               </div>
               <div className="drip-kpi-item">
                 <span className="drip-kpi-label">{t("drip.dischargePeriod")}</span>
                 <strong className="drip-kpi-value text-amber">{isDaysValid ? periodLabel : t("drip.invalidDurationShort")}</strong>
-                {!demo && currentServerPreview ? <small>Первый запуск: {firstRunAtLabel}</small> : null}
+                {!demo && currentServerPreview ? <small>{tr("Первый запуск:", "First run:")} {firstRunAtLabel}</small> : null}
               </div>
             </div>
 
             {!demo && currentServerPreview ? <div className="drip-chart-container" style={{overflowX: "auto", maxHeight: 260}}>
               <table style={{width: "100%", textAlign: "left", borderCollapse: "collapse"}}>
-                <thead><tr><th>День</th><th>Товары</th><th>Распределение по категориям</th></tr></thead>
+                <thead><tr><th>{tr("День", "Day")}</th><th>{tr("Товары", "Products")}</th><th>{tr("Распределение по категориям", "Category distribution")}</th></tr></thead>
                 <tbody>{currentServerPreview.distribution.map((item) => <tr key={item.scheduledAt}>
-                  <td style={{padding: "10px"}}>День {item.dayNumber}<br /><small>{new Date(item.scheduledAt).toLocaleString("ru-RU", {timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short"})}</small></td>
+                  <td style={{padding: "10px"}}>{tr("День", "Day")} {item.dayNumber}<br /><small>{new Date(item.scheduledAt).toLocaleString(locale, {timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short"})}</small></td>
                   <td style={{padding: "10px"}}>{item.count}</td>
-                  <td style={{padding: "10px"}}>{Object.entries(item.categories ?? {}).map(([category, amount]) => <span key={category} style={{display: "inline-block", margin: "3px", padding: "3px 7px", borderRadius: 6, background: "var(--surface-hover, #202b3a)"}}>{category || "Без категории"} ×{amount}</span>)}</td>
+                  <td style={{padding: "10px"}}>{Object.entries(item.categories ?? {}).map(([category, amount]) => <span key={category} style={{display: "inline-block", margin: "3px", padding: "3px 7px", borderRadius: 6, background: "var(--color-paper-3)"}}>{category || tr("Без категории", "No category")} ×{amount}</span>)}</td>
                 </tr>)}</tbody>
               </table>
-              <small>Дата и категория каждого товара сохраняются при создании. Если выбор или параметры изменились, создание потребует обновить расчёт.</small>
+              <small>{tr("Дата и категория каждого товара сохраняются при создании. Если выбор или параметры изменились, создание потребует обновить расчёт.", "Each product's date and category are locked on creation. If filters or settings change, preview must refresh.")}</small>
             </div> : <div className="drip-chart-container"><div className="drip-chart-bars">{distribution.map((item) => <div key={item.dayNum} className="drip-chart-col"><span className="drip-bar-count">{item.count}</span><div className="drip-bar-track"><div className="drip-bar-fill" style={{height: `${Math.max(30, Math.round((item.count / maxDayCount) * 100))}%`}} /></div><span className="drip-bar-day">{t("drip.dayN", {day: item.dayNum})}</span></div>)}</div></div>}
 
           </div>
@@ -401,7 +402,7 @@ export function DripScheduleModal({
               ) : (
                 <>
                   <Play size={14} fill="currentColor" />
-                  <span>Создать расписание Drip Feed</span>
+                  <span>{tr("Создать расписание Drip Feed", "Create Drip Feed schedule")}</span>
                 </>
               )}
             </button>

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FileSpreadsheet, Loader2, X } from "lucide-react";
 import { RestartApiClient } from "@/features/api/client";
 import type { RestartImportRun } from "@/features/api/types";
+import { useLocaleText } from "@/features/i18n";
 import { getOttoRestartMode } from "@/features/runtime-mode";
 import { useRestartAccount } from "@/features/state/restart-account";
 
@@ -14,16 +15,23 @@ const POLL_INTERVAL_MS = 5000;
 const MINIMIZED_STORAGE_KEY = "ottoRestart:importProgressMinimized";
 const DISMISSED_PREFIX = "ottoRestart:importProgressDismissed:";
 
-function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "< 1 мин";
+function formatDuration(seconds: number, isEn: boolean): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return isEn ? "< 1 min" : "< 1 мин";
   const mins = Math.ceil(seconds / 60);
-  if (mins < 60) return `~${mins} мин`;
+  if (mins < 60) return isEn ? `~${mins} min` : `~${mins} мин`;
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `~${hours} ч ${remMins} мин` : `~${hours} ч`;
+  return remMins > 0
+    ? isEn
+      ? `~${hours} h ${remMins} min`
+      : `~${hours} ч ${remMins} мин`
+    : isEn
+      ? `~${hours} h`
+      : `~${hours} ч`;
 }
 
 export function GlobalImportProgressBar() {
+  const { isEn, locale, tr } = useLocaleText();
   const { account, ready } = useRestartAccount();
   const mode = getOttoRestartMode();
   const api = useMemo(() => new RestartApiClient(), []);
@@ -235,8 +243,8 @@ export function GlobalImportProgressBar() {
 
   if (minimized) {
     return (
-      <aside className="global-import-pill" aria-live="polite" aria-label="Прогресс импорта 3/12M">
-        <button type="button" className="global-import-pill-btn" onClick={toggleMinimized} title="Развернуть прогресс импорта">
+      <aside className="global-import-pill" aria-live="polite" aria-label={tr("Прогресс импорта 3/12M", "3/12M import progress")}>
+        <button type="button" className="global-import-pill-btn" onClick={toggleMinimized} title={tr("Развернуть прогресс импорта", "Expand import progress")}>
           {isActive ? (
             <Loader2 size={14} className="spin global-import-icon-accent" />
           ) : isSuccess ? (
@@ -245,7 +253,7 @@ export function GlobalImportProgressBar() {
             <AlertTriangle size={14} className="global-import-icon-warn" />
           )}
           <span className="global-import-pill-text">
-            Импорт {visibleRun.account} · {total > 0 ? `${pct}%` : visibleRun.runState}
+            {tr("Импорт", "Import")} {visibleRun.account} · {total > 0 ? `${pct}%` : visibleRun.runState}
           </span>
           <span className="global-import-pill-meter" aria-hidden="true">
             <i style={{ width: `${pct}%` }} />
@@ -257,7 +265,7 @@ export function GlobalImportProgressBar() {
   }
 
   return (
-    <aside className="global-import-widget" aria-live="polite" aria-label="Прогресс массового импорта 3/12M">
+    <aside className="global-import-widget" aria-live="polite" aria-label={tr("Прогресс массового импорта 3/12M", "Bulk 3/12M import progress")}>
       <div className="global-import-head">
         <div className="global-import-title-wrap">
           {isActive ? (
@@ -268,8 +276,8 @@ export function GlobalImportProgressBar() {
             <AlertTriangle size={15} className="global-import-icon-warn" />
           )}
           <FileSpreadsheet size={14} style={{ opacity: 0.75, flexShrink: 0 }} />
-          <strong className="global-import-filename" title={visibleRun.filename ?? "Импорт"}>
-            {visibleRun.filename || "Импорт списка"}
+          <strong className="global-import-filename" title={visibleRun.filename ?? tr("Импорт", "Import")}>
+            {visibleRun.filename || tr("Импорт списка", "List import")}
           </strong>
           <span className="global-import-account">{visibleRun.account}</span>
         </div>
@@ -279,8 +287,8 @@ export function GlobalImportProgressBar() {
             type="button"
             className="global-import-icon-btn"
             onClick={toggleMinimized}
-            title="Свернуть"
-            aria-label="Свернуть индикатор импорта"
+            title={tr("Свернуть", "Minimize")}
+            aria-label={tr("Свернуть индикатор импорта", "Minimize import indicator")}
           >
             <ChevronDown size={14} />
           </button>
@@ -289,8 +297,8 @@ export function GlobalImportProgressBar() {
               type="button"
               className="global-import-icon-btn"
               onClick={() => dismissRun(visibleRun.id)}
-              title="Скрыть"
-              aria-label="Скрыть уведомление об импорте"
+              title={tr("Скрыть", "Dismiss")}
+              aria-label={tr("Скрыть уведомление об импорте", "Dismiss import notice")}
             >
               <X size={14} />
             </button>
@@ -307,20 +315,20 @@ export function GlobalImportProgressBar() {
 
       <div className="global-import-stats-row">
         <span className="tabular-nums">
-          <strong>{processed.toLocaleString("ru-RU")}</strong> / {total.toLocaleString("ru-RU")} ({pct}%)
+          <strong>{processed.toLocaleString(locale)}</strong> / {total.toLocaleString(locale)} ({pct}%)
         </span>
         <span className="global-import-eta tabular-nums">
           {isActive
             ? rowsPerMin
-              ? `${rowsPerMin} стр/мин${etaSeconds ? ` · ${formatDuration(etaSeconds)}` : ""}`
+              ? `${rowsPerMin} ${tr("стр/мин", "rows/min")}${etaSeconds ? ` · ${formatDuration(etaSeconds, isEn)}` : ""}`
               : visibleRun.runState === "PENDING"
-                ? "В очереди..."
-                : "Расчёт скорости..."
+                ? tr("В очереди...", "Queued...")
+                : tr("Расчёт скорости...", "Calculating speed...")
             : isSuccess
-              ? "Импорт завершён"
+              ? tr("Импорт завершён", "Import complete")
               : visibleRun.runState === "PARTIAL"
-                ? "Завершён с ошибками"
-                : `Статус: ${visibleRun.runState}`}
+                ? tr("Завершён с ошибками", "Completed with errors")
+                : `${tr("Статус:", "Status:")} ${visibleRun.runState}`}
         </span>
       </div>
 
@@ -329,35 +337,35 @@ export function GlobalImportProgressBar() {
           <span>Afterbuy: <strong>{visibleRun.afterbuyCount}</strong></span>
           <span>OTTO Direct: <strong>{visibleRun.directOttoCount}</strong></span>
           {alreadyInCatalogCount > 0 ? (
-            <span title="Эти товары уже есть в каталоге — пропущены без повторного импорта">
-              Уже в каталоге (пропущено): <strong>{alreadyInCatalogCount}</strong>
+            <span title={tr("Эти товары уже есть в каталоге — пропущены без повторного импорта", "These items are already in the catalog — skipped without re-import")}>
+              {tr("Уже в каталоге (пропущено):", "Already in catalog (skipped):")} <strong>{alreadyInCatalogCount}</strong>
             </span>
           ) : null}
           {duplicateInFileCount > 0 ? (
-            <span title="Повторяющиеся строки внутри самого файла пропущены">
-              Дубли в файле: <strong>{duplicateInFileCount}</strong>
+            <span title={tr("Повторяющиеся строки внутри самого файла пропущены", "Duplicate rows inside the file were skipped")}>
+              {tr("Дубли в файле:", "Duplicates in file:")} <strong>{duplicateInFileCount}</strong>
             </span>
           ) : null}
           {protectedFactoryCount > 0 ? (
-            <span title="Товары из запрещённых/защищённых фабрик пропущены автоматически">
-              Запрещ. фабрики (пропущено): <strong>{protectedFactoryCount}</strong>
+            <span title={tr("Товары из запрещённых/защищённых фабрик пропущены автоматически", "Items from excluded/protected factories were skipped automatically")}>
+              {tr("Запрещ. фабрики (пропущено):", "Protected factories (skipped):")} <strong>{protectedFactoryCount}</strong>
             </span>
           ) : null}
           {duplicateIdentifierCount > 0 ? (
-            <span title="В Aftercool найдено несколько фабрик на один EAN — пропущено">
-              Дубли EAN (пропущено): <strong>{duplicateIdentifierCount}</strong>
+            <span title={tr("В Aftercool найдено несколько фабрик на один EAN — пропущено", "Multiple factories found for one EAN in Aftercool — skipped")}>
+              {tr("Дубли EAN (пропущено):", "Duplicate EANs (skipped):")} <strong>{duplicateIdentifierCount}</strong>
             </span>
           ) : null}
           {technicalErrorCount > 0 ? (
             <span className="global-import-err-count">
               {protectedFactoryCount === 0 && duplicateIdentifierCount === 0 && summaryObj?.technicalErrorCount === undefined
-                ? "Пропущено / ошибки"
-                : "Ошибки"}: <strong>{technicalErrorCount}</strong>
+                ? tr("Пропущено / ошибки", "Skipped / errors")
+                : tr("Ошибки", "Errors")}: <strong>{technicalErrorCount}</strong>
             </span>
           ) : null}
         </div>
         <Link href="/discover" className="global-import-link">
-          Подробнее
+          {tr("Подробнее", "Details")}
         </Link>
       </div>
     </aside>

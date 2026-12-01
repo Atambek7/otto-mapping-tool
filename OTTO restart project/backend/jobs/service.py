@@ -291,6 +291,69 @@ def enqueue_job(
     return EnqueueResult(_job_from_row(existing), created=False)
 
 
+def enqueue_jobs_batch(
+    connection: Connection,
+    *,
+    account: str,
+    job_type: str,
+    entries: Sequence[Mapping[str, Any]],
+    priority: int = 0,
+    max_attempts: int = 5,
+    now: datetime | None = None,
+    chunk_size: int = 500,
+) -> int:
+    """Bulk-insert idempotent production jobs in bounded chunks without per-row round-trips."""
+    normalized_account = _validate_account(account)
+    if not isinstance(job_type, str) or not _JOB_TYPE.fullmatch(job_type):
+        raise ValueError("job_type is invalid")
+    if isinstance(priority, bool) or not isinstance(priority, int) or not -100 <= priority <= 100:
+        raise ValueError("priority must be between -100 and 100")
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not 1 <= max_attempts <= 20:
+        raise ValueError("max_attempts must be between 1 and 20")
+    if not entries:
+        return 0
+
+    current = _now(now)
+    rows: list[dict[str, Any]] = []
+    for entry in entries:
+        key = entry["idempotency_key"]
+        if not isinstance(key, str) or not 8 <= len(key) <= 128:
+            raise ValueError("idempotency_key length must be between 8 and 128")
+        payload_json, payload_hash = _payload_and_hash(entry["payload"])
+        avail = entry.get("available_at")
+        eligible_at = _now(avail) if avail else current
+        rows.append(
+            {
+                "account": normalized_account,
+                "job_type": job_type,
+                "idempotency_key": key,
+                "payload_json": payload_json,
+                "payload_hash": payload_hash,
+                "priority": priority,
+                "max_attempts": max_attempts,
+                "available_at": eligible_at,
+                "now": current,
+            }
+        )
+
+    stmt = text(
+        """
+        INSERT INTO background_jobs (
+            account, data_scope, job_type, idempotency_key, payload_json,
+            payload_hash, priority, max_attempts, available_at, created_at, updated_at
+        ) VALUES (
+            :account, 'PRODUCTION', :job_type, :idempotency_key,
+            CAST(:payload_json AS jsonb), :payload_hash, :priority,
+            :max_attempts, :available_at, :now, :now
+        )
+        ON CONFLICT (account, data_scope, job_type, idempotency_key) DO NOTHING
+        """
+    )
+    for offset in range(0, len(rows), chunk_size):
+        connection.execute(stmt, rows[offset : offset + chunk_size])
+    return len(rows)
+
+
 def claim_next_job(
     connection: Connection,
     *,

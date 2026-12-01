@@ -41,6 +41,14 @@ class PortalMediaUnitTests(unittest.TestCase):
         self.assertEqual(parsed_id, "0f1e2d3c4b5a")
         self.assertEqual(parsed_url, "https://i.otto.de/i/otto/0f1e2d3c4b5a")
 
+        # When both an explicit i.otto.de URL and a different internal assetId are present, prefer the explicit URL
+        pref_id, pref_url = canonical_portal_image_url(
+            asset_id="946e57b6-f0aa-4c45-892a-4b21627d60f7",
+            url="https://i.otto.de/i/otto/3f92fa7e-d1a3-4745-b306-8e8ff0acebf7",
+        )
+        self.assertEqual(pref_id, "3f92fa7e-d1a3-4745-b306-8e8ff0acebf7")
+        self.assertEqual(pref_url, "https://i.otto.de/i/otto/3f92fa7e-d1a3-4745-b306-8e8ff0acebf7")
+
         for bad in (
             {"url": "http://i.otto.de/i/otto/abc12345"},
             {"url": "https://evil.example/i/otto/abc12345"},
@@ -85,6 +93,44 @@ class PortalMediaUnitTests(unittest.TestCase):
                 ("https://i.otto.de/i/otto/asset-two-123", PORTAL_MEDIA_SOURCE_REF),
             ],
         )
+
+    def test_store_uploaded_portal_image_hosts_jpeg_and_preserves_hosted_url(self) -> None:
+        import base64
+        import io
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from services.portal_media_service import store_uploaded_portal_image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (600, 600), color=(120, 80, 40)).save(buf, format="PNG")
+        data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            asset_id, hosted_url = store_uploaded_portal_image(
+                account="XL",
+                asset_key="946e57b6-f0aa-4c45-892a-4b21627d60f7",
+                data_url=data_url,
+                public_base_url="https://omt.automatonsoft.de",
+                storage_dir=tmp_dir,
+            )
+            self.assertEqual(asset_id, "946e57b6-f0aa-4c45-892a-4b21627d60f7")
+            self.assertTrue(hosted_url.startswith("https://omt.automatonsoft.de/restart/media/upscaled_XL_"))
+            self.assertTrue(hosted_url.endswith(".jpg"))
+            saved_file = Path(tmp_dir) / hosted_url.rsplit("/", 1)[-1]
+            self.assertTrue(saved_file.is_file())
+            with Image.open(saved_file) as img:
+                self.assertGreaterEqual(max(img.size), 1000)
+
+            # Preserves hosted /restart/media/ URL instead of reverting to 404 i.otto.de URL
+            parsed_id, parsed_url = canonical_portal_image_url(asset_id=asset_id, url=hosted_url)
+            self.assertEqual(parsed_id, asset_id)
+            self.assertEqual(parsed_url, hosted_url)
+            gallery = portal_gallery_urls_from_attributes({
+                "portalMediaGallery": [{"position": 0, "assetId": asset_id, "url": hosted_url}]
+            })
+            self.assertEqual(len(gallery), 1)
+            self.assertEqual(gallery[0]["url"], hosted_url)
 
 
 class PortalMediaPostgresTests(unittest.TestCase):
@@ -288,6 +334,100 @@ class PortalMediaPostgresTests(unittest.TestCase):
             issue_codes = {i.code for i in qc.issues}
             self.assertNotIn("IMAGES_MISSING", issue_codes)
             self.assertNotIn("IMAGE_SOURCE_UNVERIFIED", issue_codes)
+
+    def test_savepoint_isolates_invalid_media_item_and_enforces_upload_limit(self) -> None:
+        valid_sku = "4062292990001"
+        bad_sku = "4062292990002"
+        with self.engine.begin() as conn:
+            for sku in (valid_sku, bad_sku):
+                conn.execute(
+                    text(
+                        "INSERT INTO source_products(id,account,data_scope,source_type,aftercool_sku,aftercool_ean,original_title,original_price_cents,category,image_url,attributes_json) "
+                        "VALUES (:id,'XL','PRODUCTION','OTTO_DIRECT',:sku,:sku,'Test Item',10000,'Tisch',NULL,'{}'::jsonb)"
+                    ),
+                    {"id": str(uuid4()), "sku": sku},
+                )
+
+        # 51 data URL items must be rejected upfront
+        too_many_uploads = [
+            {
+                "sku": f"406229290{idx:04d}",
+                "assets": [{"position": 0, "assetId": f"a-{idx}", "imageDataUrl": "data:image/png;base64,AAAA"}],
+            }
+            for idx in range(51)
+        ]
+        with self.engine.begin() as conn:
+            with self.assertRaises(PortalMediaError) as limit_err:
+                save_portal_media_assets(conn, account="XL", actor="operator", items=too_many_uploads)
+            self.assertEqual(limit_err.exception.code, "PORTAL_MEDIA_UPLOAD_BATCH_TOO_LARGE")
+
+        # Per-item SAVEPOINT: invalid media URL on bad_sku must NOT roll back valid_sku
+        with self.engine.begin() as conn:
+            saved = save_portal_media_assets(
+                conn,
+                account="XL",
+                actor="operator",
+                items=[
+                    {
+                        "sku": bad_sku,
+                        "assets": [{"position": 0, "url": "https://evil.example/i/otto/bad-asset"}],
+                    },
+                    {
+                        "sku": valid_sku,
+                        "assets": [{"position": 0, "assetId": "valid-asset-001", "url": "https://i.otto.de/i/otto/valid-asset-001"}],
+                    },
+                ],
+            )
+            self.assertEqual(saved["updatedCount"], 1)
+            self.assertEqual(saved["errorCount"], 1)
+            by_sku = {r["sku"]: r for r in saved["results"]}
+            self.assertEqual(by_sku[valid_sku]["status"], "SAVED")
+            self.assertEqual(by_sku[bad_sku]["status"], "ERROR")
+            self.assertEqual(by_sku[bad_sku]["errorCode"], "PORTAL_MEDIA_URL_INVALID")
+
+        with self.engine.connect() as conn:
+            valid_img = conn.execute(
+                text("SELECT image_url FROM source_products WHERE account='XL' AND aftercool_sku=:sku"),
+                {"sku": valid_sku},
+            ).scalar_one()
+            bad_img = conn.execute(
+                text("SELECT image_url FROM source_products WHERE account='XL' AND aftercool_sku=:sku"),
+                {"sku": bad_sku},
+            ).scalar_one()
+        self.assertEqual(valid_img, "https://i.otto.de/i/otto/valid-asset-001")
+        self.assertIsNone(bad_img)
+
+    def test_remaining_count_and_not_found_resumable_wave_exclusion(self) -> None:
+        skus = ["4062292991001", "4062292991002", "4062292991003"]
+        with self.engine.begin() as conn:
+            for sku in skus:
+                conn.execute(
+                    text(
+                        "INSERT INTO source_products(id,account,data_scope,source_type,aftercool_sku,aftercool_ean,original_title,original_price_cents,category,image_url,attributes_json) "
+                        "VALUES (:id,'JV','PRODUCTION','OTTO_DIRECT',:sku,:sku,'Wave Item',10000,'Tisch',NULL,'{}'::jsonb)"
+                    ),
+                    {"id": str(uuid4()), "sku": sku},
+                )
+            wave1 = list_missing_portal_media(conn, account="JV", limit=2, include_resolved=False)
+            self.assertEqual(wave1["total"], 2)
+            self.assertGreaterEqual(wave1["remainingCount"], 3)
+
+            # Mark 1 item NOT_FOUND and 1 item NO_IMAGES -> next wave must skip both
+            save_portal_media_assets(
+                conn,
+                account="JV",
+                actor="operator",
+                items=[
+                    {"sku": skus[0], "status": "NOT_FOUND", "assets": []},
+                    {"sku": skus[1], "status": "NO_IMAGES", "assets": []},
+                ],
+            )
+            wave2 = list_missing_portal_media(conn, account="JV", limit=50, include_resolved=False)
+            wave2_skus = {item["sku"] for item in wave2["items"]}
+            self.assertNotIn(skus[0], wave2_skus)
+            self.assertNotIn(skus[1], wave2_skus)
+            self.assertIn(skus[2], wave2_skus)
+            self.assertEqual(wave2["remainingCount"], wave1["remainingCount"] - 2)
 
 
 if __name__ == "__main__":

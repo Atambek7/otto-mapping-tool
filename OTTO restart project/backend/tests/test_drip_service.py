@@ -104,12 +104,18 @@ class DripServicePostgresTests(unittest.TestCase):
             connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {quote(self.database_name)}")
 
     def test_attempt_history_migration_empty_downgrade_and_upgrade(self) -> None:
+        from migration_runner import discover_migrations
+
+        migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+        revisions_from_24 = [rev for rev in discover_migrations(migrations_dir) if rev.version >= 24]
+        self.assertGreaterEqual(len(revisions_from_24), 3)
         with self.engine.begin() as conn:
-            conn.exec_driver_sql((Path(__file__).resolve().parents[1] / "migrations/0026_allow_immediate_day_schedule_update.down.sql").read_text())
-            conn.exec_driver_sql((Path(__file__).resolve().parents[1] / "migrations/0025_mass_import_indexes.down.sql").read_text())
-            conn.exec_driver_sql((Path(__file__).resolve().parents[1] / "migrations/0024_submission_attempt_revision_history.down.sql").read_text())
-            conn.execute(text("DELETE FROM schema_migrations WHERE version IN (24, 25, 26)"))
-        self.assertEqual(upgrade(self.engine).applied_versions, (24, 25, 26))
+            for rev in reversed(revisions_from_24):
+                down_path = rev.path.with_name(rev.path.name.replace(".sql", ".down.sql"))
+                conn.exec_driver_sql(down_path.read_text(encoding="utf-8"))
+            conn.execute(text("DELETE FROM schema_migrations WHERE version >= 24"))
+        expected = tuple(rev.version for rev in revisions_from_24)
+        self.assertEqual(upgrade(self.engine).applied_versions, expected)
 
     def test_0011_down_script_reverts_empty_schedule_schema(self) -> None:
         down_path = Path(__file__).resolve().parents[1] / "migrations" / "0011_drip_feed_schedules.down.sql"
@@ -1689,6 +1695,92 @@ class DripServicePostgresTests(unittest.TestCase):
             self.assertEqual(connection.execute(text("SELECT status FROM restart_operations WHERE id=:id"),
                                                 {"id": operation["operationId"]}).scalar_one(), "READY")
 
+    def test_manual_price_operation_passes_begin_submission_attempt_and_blocks_if_edited(self) -> None:
+        from uuid import uuid4
+        from services.operation_service import append_operation_revision
+        from services.preparation_service import manual_price_snapshot
+        from services.qc_service import QC_POLICY_VERSION
+
+        operation = self.make_ready_operation()
+        manual_snap = manual_price_snapshot(49999, otto_price_cents=5000, aftercool_price_cents=5000)
+        with self.engine.begin() as connection:
+            op_row = connection.execute(
+                text("SELECT version FROM restart_operations WHERE id=:id"),
+                {"id": operation["operationId"]},
+            ).mappings().one()
+            rev = connection.execute(
+                text("SELECT * FROM operation_revisions WHERE operation_id=:id AND revision_number=1"),
+                {"id": operation["operationId"]},
+            ).mappings().one()
+            new_payload = dict(rev["payload_json"])
+            new_payload["priceCents"] = 49999
+            new_payload["ottoProductPayload"] = {
+                **new_payload["ottoProductPayload"],
+                "pricing": {
+                    **(new_payload["ottoProductPayload"].get("pricing") or {}),
+                    "standardPrice": {"amount": 499.99, "currency": "EUR"},
+                    "msrp": {"amount": manual_snap["uvpPriceCents"] / 100, "currency": "EUR"},
+                },
+            }
+            new_rev = append_operation_revision(
+                connection,
+                account="XL",
+                operation_id=operation["operationId"],
+                expected_version=int(op_row["version"]),
+                source_snapshot=dict(rev["source_snapshot_json"]),
+                content=dict(rev["content_json"]),
+                price_snapshot=manual_snap,
+                fulfillment_snapshot=dict(rev["fulfillment_snapshot_json"]),
+                gtin_evidence_ids=list(rev["gtin_evidence_ids_json"] or []),
+                payload=new_payload,
+                actor="offline-operator",
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO qc_results (id, operation_id, revision_id, account, data_scope, outcome, "
+                    "policy_version, payload_hash, result_json, created_by) "
+                    "VALUES (:id, :op_id, :rev_id, 'XL', 'PRODUCTION', 'PASSED_AUTO', :policy, :hash, '{}'::jsonb, 'offline-operator')"
+                ),
+                {
+                    "id": str(uuid4()),
+                    "op_id": operation["operationId"],
+                    "rev_id": new_rev["id"],
+                    "policy": QC_POLICY_VERSION,
+                    "hash": new_rev["payloadHash"],
+                },
+            )
+            connection.execute(
+                text("UPDATE restart_operations SET status='READY' WHERE id=:id"),
+                {"id": operation["operationId"]},
+            )
+            expected_op_version = int(op_row["version"]) + 1
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        _, batch = self.create_and_start([operation], now=now)
+        with self.engine.connect() as connection:
+            item = connection.execute(text("SELECT id,scheduled_at FROM restart_items WHERE batch_id=:id"), {"id": batch["id"]}).mappings().one()
+            generation = connection.execute(text("SELECT schedule_generation FROM restart_batches WHERE id=:id"), {"id": batch["id"]}).scalar_one()
+        with self.engine.begin() as connection:
+            release_scheduled_item(
+                connection, account="XL",
+                payload={"batchId": batch["id"], "itemId": str(item["id"]), "scheduleGeneration": generation},
+                now=item["scheduled_at"] + timedelta(seconds=1), submit_enabled=True,
+            )
+        with self.engine.connect() as connection:
+            job_id = str(connection.execute(text(
+                "SELECT id FROM background_jobs WHERE job_type='otto.submit_product' AND account='XL'"
+            )).scalar_one())
+        with self.engine.begin() as connection:
+            prepared = begin_submission_attempt(
+                connection, account="XL", item_id=int(item["id"]), expected_operation_version=expected_op_version,
+                background_job_id=job_id,
+                source_price_account="XL",
+                source_price_response={"sku": operation["sourceSku"], "standardPrice": {"amount": "55.00", "currency": "EUR"}},
+                aftercool_price_cents=5500,
+                source_price_checked_at=datetime.now(timezone.utc), actor="offline-operator",
+                approved_evidence_types=SUBMISSION_EVIDENCE_TYPES,
+            )
+        self.assertEqual(prepared["attemptNumber"], 1)
+
     def test_normalized_response_classifier_fails_closed_for_missing_sku_result_and_untrusted_href(self) -> None:
         missing = classify_submission_response(http_status=200, target_sku="target-1", response={})
         self.assertEqual((missing["status"], missing["errorCode"]), ("UNKNOWN", "PER_SKU_RESULT_REQUIRED"))
@@ -1843,7 +1935,7 @@ class DripServicePostgresTests(unittest.TestCase):
     def test_online_confirmation_polls_six_hours_and_manual_recheck_revives_deadline(self) -> None:
         from services.otto_processing_service import maybe_enqueue_online_confirmation
 
-        self.assertEqual(ONLINE_DEADLINE, timedelta(hours=6))
+        self.assertEqual(ONLINE_DEADLINE, timedelta(hours=24))
         operation, attempt, item_id = self.prepare_submission_fixture()
         self.confirm_processing(operation, attempt)
         t0 = datetime(2026, 2, 1, 10, 0, tzinfo=timezone.utc)
@@ -1855,7 +1947,7 @@ class DripServicePostgresTests(unittest.TestCase):
                 {"id": operation["operationId"]},
             ).mappings().one()
         self.assertEqual(poll["state"], "POLLING")
-        self.assertEqual(poll["deadline_at"], t0 + timedelta(hours=6))
+        self.assertEqual(poll["deadline_at"], t0 + timedelta(hours=24))
 
         past_deadline = datetime.now(timezone.utc) - timedelta(seconds=5)
         with self.engine.begin() as connection:
@@ -1892,7 +1984,7 @@ class DripServicePostgresTests(unittest.TestCase):
                 connection, account="XL", operation_id=operation["operationId"], actor="op", now=recheck_at,
             )
         self.assertEqual((rechecked["state"], rechecked["recheckNumber"]), ("POLLING", 1))
-        self.assertEqual(rechecked["deadlineAt"], (recheck_at + timedelta(hours=6)).isoformat())
+        self.assertEqual(rechecked["deadlineAt"], (recheck_at + timedelta(hours=24)).isoformat())
         with self.engine.connect() as connection:
             revived_item = connection.execute(
                 text("SELECT status,last_error_code FROM restart_items WHERE id=:id"),

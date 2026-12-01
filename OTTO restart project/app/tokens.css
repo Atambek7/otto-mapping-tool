@@ -1,5 +1,5 @@
-/* Hallmark · mode: redesign · depth: full · scope: app · genre: modern-minimal · theme: brand-custom · modes: light+dark · posture: restrained · v2.0.0 */
-/* critique: unifies three fragmented stylesheets into one token-driven operational surface ladder with strict light/dark parity */
+/* Hallmark · mode: redesign · depth: full · scope: app · genre: modern-minimal · theme: brand-custom · modes: light+dark · posture: restrained · v2.1.0 */
+/* Unified token-driven operational surface ladder with Obsidian & Crimson (dark) and Clean Alabaster & Red (light) parity */
 
 :root,
 .restart-app,
@@ -7,6 +7,7 @@
   color-scheme: light;
 
   /* Typography */
+  --font-montserrat: "Montserrat", "Montserrat Fallback";
   --font-sans: var(--font-montserrat), "Montserrat", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 
@@ -19,7 +20,7 @@
   --text-xl: 1.5rem;      /* 24px — page titles (h1) */
   --text-2xl: 1.75rem;    /* 28px — primary hero / stat display */
 
-  /* Spacing Scale (craft.md § 3) */
+  /* Spacing Scale */
   --space-3xs: 2px;
   --space-2xs: 4px;
   --space-xs: 8px;
@@ -38,7 +39,7 @@
   --control-md: 38px;
   --control-lg: 42px;
 
-  /* Motion Tokens (craft.md § 5) */
+  /* Motion Tokens */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-in: cubic-bezier(0.64, 0, 0.78, 0);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
@@ -46,26 +47,29 @@
   --dur-short: 220ms;
   --dur-long: 420ms;
 
-  /* Surface Ladder — Light Mode (Warm Alabaster) */
-  --color-paper: #F7F8FA;
+  /* Surface Ladder — Light Mode (Clean Alabaster / Crisp White) */
+  --color-paper: #FAFAFA;
   --color-paper-2: #FFFFFF;
-  --color-paper-3: #F1F4F8;
-  --color-paper-hover: #F8FAFC;
-  --color-rule: #DCE3EC;
-  --color-rule-subtle: #E8EEF5;
+  --color-paper-3: #F4F4F5;
+  --color-paper-hover: #F4F4F5;
+  --color-rule: #E4E4E7;
+  --color-rule-subtle: #F4F4F5;
 
   /* Ink Hierarchy — Light Mode */
-  --color-ink: #172033;
-  --color-ink-2: #475569;
-  --color-muted: #64748B;
+  --color-ink: #18181B;
+  --color-ink-2: #52525B;
+  --color-muted: #71717A;
 
   /* Primary Brand Signal — Light Mode */
-  --color-accent: #F4512C;
-  --color-accent-hover: #E64320;
-  --color-accent-soft: #FFF7ED;
-  --color-accent-border: #FED7AA;
+  --color-accent: #EF4444;        /* Primary Red */
+  --color-accent-hover: #DC2626;  /* Hover Red */
+  --color-accent-active: #B91C1C; /* Active Red */
+  --color-accent-light: #FEE2E2;  /* Light Red Background */
+  --color-accent-soft: #FFF1F2;   /* Soft Red */
+  --color-accent-border: #FECACA;
   --color-accent-ink: #FFFFFF;
-  --color-focus: #F4512C;
+  --color-focus: #EF4444;
+  --color-glow: #EF4444;
 
   /* Semantic Status Tokens — Light Mode (WCAG AA >= 4.5:1) */
   --status-ready-bg: #DCFCE7;
@@ -80,9 +84,9 @@
   --status-12m-border: #FED7AA;
   --status-12m-ink: #C2410C;
 
-  --status-error-bg: #FFE4E6;
-  --status-error-border: #FECDD3;
-  --status-error-ink: #BE123C;
+  --status-error-bg: #FEE2E2;
+  --status-error-border: #FECACA;
+  --status-error-ink: #B91C1C;
 
   --status-pub-bg: #CFFAFE;
   --status-pub-border: #A5F3FC;
@@ -100,42 +104,46 @@
   --accent: var(--color-accent);
   --accent-hover: var(--color-accent-hover);
   --accent-soft: var(--color-accent-soft);
-  --accent-rgb: 244, 81, 44;
+  --accent-rgb: 239, 68, 68;
+  --accent-glow-rgb: 239, 68, 68;
   --success: var(--status-ready-ink);
   --warning: var(--status-3m-ink);
   --error: var(--status-error-ink);
   --sidebar: var(--color-paper-2);
   --sidebar-text: var(--color-ink);
   --sidebar-muted: var(--color-muted);
-  --shadow: 0 1px 2px rgba(23, 32, 51, 0.05);
-  --shadow-card: 0 1px 2px rgba(23, 32, 51, 0.05);
-  --shadow-overlay: 0 16px 40px rgba(23, 32, 51, 0.14);
+  --shadow: 0 1px 2px rgba(24, 24, 27, 0.05);
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.05);
+  --shadow-overlay: 0 16px 40px rgba(24, 24, 27, 0.14);
 }
 
 .restart-app[data-theme="dark"],
 .catalog-hover-preview[data-theme="dark"] {
   color-scheme: dark;
 
-  /* Surface Ladder — Dark Mode (Inferno Slate, +3% L steps, no shadows) */
-  --color-paper: #0D1016;
-  --color-paper-2: #141923;
-  --color-paper-3: #1B2230;
-  --color-paper-hover: #182030;
-  --color-rule: #293241;
-  --color-rule-subtle: rgba(255, 255, 255, 0.05);
+  /* Surface Ladder — Dark Mode (Obsidian & Crimson) */
+  --color-paper: #050505;         /* Фон */
+  --color-paper-2: #0D0D0D;       /* Основные панели */
+  --color-paper-3: #141417;       /* Поднятые элементы управления */
+  --color-paper-hover: #18181B;   /* Hover поверхностей */
+  --color-rule: #222226;
+  --color-rule-subtle: rgba(255, 255, 255, 0.06);
 
   /* Ink Hierarchy — Dark Mode */
-  --color-ink: #F3F5F8;
-  --color-ink-2: #9AA7B8;
-  --color-muted: #64748B;
+  --color-ink: #F5F5F5;           /* Основной текст */
+  --color-ink-2: #A1A1AA;         /* Вторичный текст */
+  --color-muted: #A1A1AA;         /* Вторичный текст */
 
   /* Primary Brand Signal — Dark Mode */
-  --color-accent: #FF5A36;
-  --color-accent-hover: #FF704D;
-  --color-accent-soft: rgba(255, 90, 54, 0.10);
-  --color-accent-border: rgba(255, 90, 54, 0.35);
+  --color-accent: #FF3028;        /* Акцентный красный */
+  --color-accent-hover: #FF5A36;  /* Свечение / hover */
+  --color-accent-active: #E0241E;
+  --color-accent-light: rgba(255, 48, 40, 0.16);
+  --color-accent-soft: rgba(255, 48, 40, 0.11);
+  --color-accent-border: rgba(255, 90, 54, 0.38);
   --color-accent-ink: #FFFFFF;
-  --color-focus: #FF5A36;
+  --color-focus: #FF5A36;         /* Свечение */
+  --color-glow: #FF5A36;          /* Свечение */
 
   /* Semantic Status Tokens — Dark Mode */
   --status-ready-bg: rgba(16, 185, 129, 0.12);
@@ -150,9 +158,9 @@
   --status-12m-border: rgba(249, 115, 22, 0.28);
   --status-12m-ink: #FB923C;
 
-  --status-error-bg: rgba(244, 63, 94, 0.12);
-  --status-error-border: rgba(244, 63, 94, 0.30);
-  --status-error-ink: #FB7185;
+  --status-error-bg: rgba(255, 48, 40, 0.15);
+  --status-error-border: rgba(255, 48, 40, 0.42);
+  --status-error-ink: #FF8A85;
 
   --status-pub-bg: rgba(6, 182, 212, 0.12);
   --status-pub-border: rgba(6, 182, 212, 0.28);
@@ -170,7 +178,8 @@
   --accent: var(--color-accent);
   --accent-hover: var(--color-accent-hover);
   --accent-soft: var(--color-accent-soft);
-  --accent-rgb: 255, 90, 54;
+  --accent-rgb: 255, 48, 40;
+  --accent-glow-rgb: 255, 90, 54;
   --success: var(--status-ready-ink);
   --warning: var(--status-3m-ink);
   --error: var(--status-error-ink);
@@ -179,6 +188,5 @@
   --sidebar-muted: var(--color-ink-2);
   --shadow: none;
   --shadow-card: none;
-  --shadow-overlay: 0 20px 50px rgba(0, 0, 0, 0.65);
+  --shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 48, 40, 0.12);
 }
-

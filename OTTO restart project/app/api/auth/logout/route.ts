@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE, verifySessionToken } from "@/features/auth/session";
-import { CSRF_COOKIE, verifyCsrf } from "@/features/auth/csrf";
+import { CSRF_COOKIE, isSecureRequest, verifyCsrf } from "@/features/auth/csrf";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -35,12 +35,14 @@ export async function POST(request: NextRequest) {
     requestId,
   });
 
+  const isSecure = isSecureRequest(request);
   response.cookies.set({
     name: SESSION_COOKIE,
     value: "",
     httpOnly: true,
     path: "/restart",
     sameSite: "lax",
+    secure: isSecure,
     maxAge: 0,
     expires: new Date(0),
   });
@@ -50,7 +52,7 @@ export async function POST(request: NextRequest) {
     httpOnly: true,
     path: "/restart",
     sameSite: "strict",
-    secure: request.nextUrl.protocol === "https:",
+    secure: isSecure,
     maxAge: 0,
     expires: new Date(0),
   });

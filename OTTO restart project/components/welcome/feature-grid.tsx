@@ -9,6 +9,7 @@ import {
   ArrowUpRight,
   type LucideIcon,
 } from "lucide-react";
+import { useLocaleText } from "@/features/i18n";
 
 interface StageAction {
   title: string;
@@ -24,63 +25,64 @@ interface WorkflowStage {
   actions: StageAction[];
 }
 
-const workflowStages: WorkflowStage[] = [
-  {
-    step: "01",
-    title: "Каталоги Afterbuy",
-    summary: "Просмотр фабрик и товаров 3/12M",
-    actions: [
-      {
-        title: "Товары Afterbuy",
-        desc: "Каталоги фабрик, мануальные цены и категории",
-        href: "/afterbuy",
-        icon: Factory,
-      },
-    ],
-  },
-  {
-    step: "02",
-    title: "Каталог OTTO",
-    summary: "Прямая работа с товарами 3/12M",
-    actions: [
-      {
-        title: "Напрямую из ОТТО",
-        desc: "Реактивация позиций каталога OTTO, ИИ-названия",
-        href: "/direct-otto",
-        icon: Send,
-      },
-    ],
-  },
-  {
-    step: "03",
-    title: "Данные и параметры",
-    summary: "Библиотека EAN и настройки",
-    actions: [
-      {
-        title: "OTTO Library",
-        desc: "Связи идентификаторов, пул EAN и история",
-        href: "/library",
-        icon: BookOpen,
-      },
-      {
-        title: "Настройки",
-        desc: "Параметры интеграций и аккаунты JV/XL",
-        href: "/settings",
-        icon: Settings2,
-      },
-    ],
-  },
-];
-
 export function FeatureGrid() {
+  const { tr } = useLocaleText();
+  const workflowStages: WorkflowStage[] = [
+    {
+      step: "01",
+      title: tr("Каталоги Afterbuy", "Afterbuy Catalogs"),
+      summary: tr("Просмотр фабрик и товаров 3/12M", "Browse factories and 3/12M products"),
+      actions: [
+        {
+          title: tr("Товары Afterbuy", "Afterbuy Products"),
+          desc: tr("Каталоги фабрик, мануальные цены и категории", "Factory catalogs, manual prices, and categories"),
+          href: "/afterbuy",
+          icon: Factory,
+        },
+      ],
+    },
+    {
+      step: "02",
+      title: tr("Каталог OTTO", "OTTO Catalog"),
+      summary: tr("Прямая работа с товарами 3/12M", "Direct work with 3/12M products"),
+      actions: [
+        {
+          title: tr("Напрямую из ОТТО", "Direct OTTO"),
+          desc: tr("Реактивация позиций каталога OTTO, ИИ-названия", "OTTO catalog reactivation and AI titles"),
+          href: "/direct-otto",
+          icon: Send,
+        },
+      ],
+    },
+    {
+      step: "03",
+      title: tr("Данные и параметры", "Data & Settings"),
+      summary: tr("Библиотека EAN и настройки", "EAN library and settings"),
+      actions: [
+        {
+          title: "OTTO Library",
+          desc: tr("Связи идентификаторов, пул EAN и история", "Identifier links, EAN pool, and history"),
+          href: "/library",
+          icon: BookOpen,
+        },
+        {
+          title: tr("Настройки", "Settings"),
+          desc: tr("Параметры интеграций и аккаунты JV/XL", "Integrations and JV/XL account settings"),
+          href: "/settings",
+          icon: Settings2,
+        },
+      ],
+    },
+  ];
+
   return (
     <section className="welcome-stages-card" aria-labelledby="stages-panel-title">
       <div className="welcome-stages-header">
         <h3 id="stages-panel-title" className="welcome-stages-title">
-          Что вы можете делать здесь
+          {tr("Что вы можете делать здесь", "What you can do here")}
         </h3>
         <p className="welcome-stages-subtitle">
-          Три этапа работы с товарами 3/12M
+          {tr("Три этапа работы с товарами 3/12M", "Three stages of working with 3/12M items")}
         </p>
       </div>
 

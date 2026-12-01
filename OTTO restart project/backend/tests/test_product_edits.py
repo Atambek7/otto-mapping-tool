@@ -99,6 +99,77 @@ class ProductEditPostgresTests(FactoryServicePostgresTests):
             except QCError as exc:
                 self.assertNotEqual(exc.code, "PRODUCT_EDITS_NOT_APPLIED")
 
+    def test_numeric_saved_edit_with_unit_passes_qc_without_attribute_error(self):
+        _, candidate, _, _ = self.stage_candidate(account="XL", run_mode="BASELINE")
+        with self.engine.begin() as conn:
+            operation = create_operation(conn, account="XL", candidate_episode_id=candidate, actor="operator")
+            schema = [
+                {"name": "Marke", "type": "STRING", "required": True},
+                {"name": "Höhe", "type": "FLOAT", "required": False},
+                {"name": "Anzahl Schubladen", "type": "INTEGER", "required": False},
+                {"name": "Belastbarkeit maximal", "type": "FLOAT", "unit": "kg", "required": False},
+            ]
+            saved = save_product_edit(
+                conn,
+                account="XL",
+                candidate_id=candidate,
+                expected_version=0,
+                title="Couchtisch Braun",
+                category="Couchtisch",
+                attributes={
+                    "Marke": "XLMOEBEL",
+                    "Höhe": "37",
+                    "Anzahl Schubladen": "0",
+                    "Belastbarkeit maximal": "140 Kg",
+                },
+                actor="operator",
+            )
+            self.assertEqual(saved["edit"]["version"], 1)
+            op_ver = conn.execute(text("SELECT version FROM restart_operations WHERE id=:id"), {"id": operation["id"]}).scalar_one()
+            append_operation_revision(
+                conn,
+                account="XL",
+                operation_id=operation["id"],
+                expected_version=op_ver,
+                source_snapshot={"categorySchema": {"category": "Couchtisch", "attributes": schema}},
+                content={
+                    "title": "Couchtisch Braun",
+                    "category": "Couchtisch",
+                    "attributes": [
+                        {"name": "Marke", "value": "XLMOEBEL"},
+                        {"name": "Höhe", "value": "37"},
+                        {"name": "Anzahl Schubladen", "value": "0"},
+                        {"name": "Belastbarkeit maximal", "value": "140"},
+                    ],
+                },
+                price_snapshot={},
+                fulfillment_snapshot={},
+                gtin_evidence_ids=[],
+                payload={
+                    "title": "Couchtisch Braun",
+                    "category": "Couchtisch",
+                    "attributes": [
+                        {"name": "Marke", "value": "XLMOEBEL"},
+                        {"name": "Höhe", "value": "37"},
+                        {"name": "Anzahl Schubladen", "value": "0"},
+                        {"name": "Belastbarkeit maximal", "value": "140"},
+                    ],
+                },
+                actor="operator",
+            )
+            op_ver = conn.execute(text("SELECT version FROM restart_operations WHERE id=:id"), {"id": operation["id"]}).scalar_one()
+            try:
+                record_operation_qc(
+                    conn,
+                    account="XL",
+                    operation_id=operation["id"],
+                    expected_version=op_ver,
+                    actor="operator",
+                    approved_evidence_types=(),
+                )
+            except QCError as exc:
+                self.assertNotEqual(exc.code, "PRODUCT_EDITS_NOT_APPLIED")
+
     def test_catalog_price_preview_uses_verified_sources_and_current_xl_policy(self):
         source_id, candidate, _, sku = self.stage_candidate(account="XL", run_mode="BASELINE")
         source2, candidate2, _, sku2 = self.stage_candidate(account="XL", run_mode="BASELINE")
@@ -330,3 +401,148 @@ class ProductEditPostgresTests(FactoryServicePostgresTests):
         self.assertCountEqual(results, ["saved", "VERSION_CONFLICT"])
         with self.engine.connect() as conn:
             self.assertEqual(get_product_edit(conn, account="JV", candidate_id=candidate)["edit"]["version"], 2)
+
+    def test_suggest_restart_title_uses_otto_bullet_points_and_description(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import app as app_module
+
+        source_id, candidate, _, _ = self.stage_candidate(account="XL", run_mode="BASELINE")
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE source_products SET category='Couchtisch', "
+                    "attributes_json=CAST(:attrs AS jsonb) WHERE id=:id"
+                ),
+                {
+                    "id": source_id,
+                    "attrs": json.dumps({
+                        "ottoProductData": {
+                            "productDescription": {
+                                "description": "<p>Couchtisch aus Massivholz 160 x 50 x 37 cm</p>",
+                                "bulletPoints": ["Edelstahlfüße", "Maße: 160 x 50 x 37 cm"],
+                                "attributes": [{"name": "Farbe", "values": ["Braun"]}],
+                            }
+                        }
+                    }),
+                },
+            )
+
+        captured = {}
+
+        class FakeService:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def suggest(self, ctx):
+                captured["ctx"] = ctx
+                return SimpleNamespace(
+                    title="Couchtisch VERONA 160 cm Braun – Holz & Edelstahl",
+                    manual_review_required=True,
+                    review_reasons=("AI_SUGGESTION_REQUIRES_REVIEW",),
+                    input_hash="h" * 64,
+                    model="gpt-4o-mini",
+                    prompt_version="v5",
+                    schema_version="v1",
+                )
+
+        req = SimpleNamespace(
+            state=SimpleNamespace(principal=SimpleNamespace(subject="operator", accounts={"XL"})),
+            headers={"origin": "http://testserver", "x-csrf-token": "ok"},
+        )
+        payload = app_module.RestartTitleSuggestionInput(
+            account="XL",
+            sourceTitle="Brauner Wohnzimmer Holz Couchtisch Edelstahlfüße Eleganter Sofatisch",
+            candidateEpisodeId=candidate,
+        )
+        with (
+            patch.object(app_module, "_require_operation_write"),
+            patch.object(app_module, "RUNTIME_CONFIG", SimpleNamespace(openai_enabled=True, otto_read_enabled=False)),
+            patch.object(app_module, "connect", side_effect=lambda: self.engine.connect()),
+            patch.object(app_module.OpenAISettings, "from_environment", return_value=SimpleNamespace(model="gpt-4o-mini")),
+            patch.object(app_module, "OpenAIResponsesClient", return_value=object()),
+            patch.object(app_module, "AISuggestionService", FakeService),
+        ):
+            res = app_module.suggest_restart_title(payload, req, x_csrf_token="ok")
+
+        self.assertEqual(res["title"], "Couchtisch VERONA 160 cm Braun – Holz & Edelstahl")
+        self.assertEqual(captured["ctx"].product_description, "<p>Couchtisch aus Massivholz 160 x 50 x 37 cm</p>")
+        self.assertEqual(captured["ctx"].category, "Couchtisch")
+        self.assertEqual(captured["ctx"].bullet_points, ("Edelstahlfüße", "Maße: 160 x 50 x 37 cm"))
+        self.assertEqual([(f.field, f.value) for f in captured["ctx"].verified_facts], [("Farbe", "Braun")])
+        self.assertTrue(captured["ctx"].allow_natural_german_rewrite)
+
+        # Fallback to live OTTO product lookup by original EAN/SKU when local ottoProductData lacks bulletPoints
+        with self.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE source_products SET attributes_json='{}'::jsonb WHERE id=:id"),
+                {"id": source_id},
+            )
+
+        class FakeOttoClient:
+            def get_product(self, sku):
+                captured["otto_lookup_sku"] = sku
+                return {
+                    "productDescription": {
+                        "category": "Couchtisch",
+                        "description": "Live OTTO Beschreibung",
+                        "bulletPoints": ["Live Bullet 1", "Live Bullet 2"],
+                        "attributes": [{"name": "Material", "values": ["Eiche"]}],
+                    }
+                }
+
+        with (
+            patch.object(app_module, "_require_operation_write"),
+            patch.object(app_module, "RUNTIME_CONFIG", SimpleNamespace(openai_enabled=True, otto_read_enabled=True)),
+            patch.object(app_module, "connect", side_effect=lambda: self.engine.connect()),
+            patch.object(app_module.OttoMarketClient, "from_environment", return_value=FakeOttoClient()),
+            patch.object(app_module.OpenAISettings, "from_environment", return_value=SimpleNamespace(model="gpt-4o-mini")),
+            patch.object(app_module, "OpenAIResponsesClient", return_value=object()),
+            patch.object(app_module, "AISuggestionService", FakeService),
+        ):
+            app_module.suggest_restart_title(payload, req, x_csrf_token="ok")
+
+        self.assertEqual(captured["ctx"].bullet_points, ("Live Bullet 1", "Live Bullet 2"))
+        self.assertEqual(captured["ctx"].product_description, "Live OTTO Beschreibung")
+
+    def test_manual_price_edit_roundtrip_preserves_price_and_updates_catalog_preview(self):
+        from services.product_catalog_service import get_product
+
+        _, candidate, _, _ = self.stage_candidate(account="XL", run_mode="BASELINE")
+        with self.engine.begin() as conn:
+            first = save_product_edit(
+                conn,
+                account="XL",
+                candidate_id=candidate,
+                expected_version=0,
+                title="Sideboard Braun 180 cm",
+                category="Sideboard",
+                attributes={"Farbe": "Braun"},
+                actor="operator",
+                price_cents=49999,
+                update_price=True,
+            )
+            self.assertEqual(first["edit"]["priceCents"], 49999)
+            self.assertEqual(first["edit"]["version"], 1)
+
+            # Saving title/category without update_price preserves the manual price
+            second = save_product_edit(
+                conn,
+                account="XL",
+                candidate_id=candidate,
+                expected_version=1,
+                title="Sideboard Braun 180 cm – Holz",
+                category="Sideboard",
+                attributes={"Farbe": "Braun"},
+                actor="operator",
+            )
+            self.assertEqual(second["edit"]["priceCents"], 49999)
+            self.assertEqual(second["edit"]["version"], 2)
+
+            product = get_product(conn, account="XL", candidate_episode_id=candidate)
+            self.assertEqual(product.price_cents, 49999)
+            self.assertEqual(product.category, "Sideboard")
+            self.assertIsNotNone(product.price_preview)
+            self.assertEqual(product.price_preview["targetCents"], 49999)
+            self.assertEqual(product.price_preview["selectedSource"], "OPERATOR_MANUAL_EDIT")
+            self.assertEqual(product.saved_edit["priceCents"], 49999)

@@ -32,12 +32,23 @@ def normalize_preparation_images(
     )
     if not candidates:
         return {}
+    mirror_urls: set[str] = set()
+    hero_url, hero_ref = candidates[0]
+    source_type = str(context.get("source_type") or "").strip().upper()
+    if (
+        str(account or "").strip().upper() == "XL"
+        and source_type in {"AFTERCOOL", "AFTERBUY"}
+        and (hero_ref.startswith("Aftercool:") or hero_ref == "OttoRestart:catalog-image")
+    ):
+        mirror_urls.add(hero_url)
     return normalize_candidate_images(
         account=account,
         urls=[url for url, _ref in candidates],
         public_base_url=getattr(config, "public_base_url", ""),
         storage_dir=getattr(config, "media_storage_dir", "/app/storage/media"),
         fetcher=fetcher,
+        mirror_urls=mirror_urls,
+        skip_unavailable=True,
     )
 
 

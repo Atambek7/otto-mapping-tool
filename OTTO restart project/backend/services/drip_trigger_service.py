@@ -214,17 +214,23 @@ def request_immediate_day(connection, *, account, batch_id, expected_version, ac
     changed = [row for row in rows if row['scheduled_at'] > cutoff]
     # Jobs already claimed/dispatched retain their delivery identity. The worker
     # reads the updated row; the normal dispatcher will recover waiting jobs.
-    for row in changed:
-        connection.execute(text("UPDATE restart_items SET scheduled_at=:now,version=version+1 WHERE id=:id AND account=:account"),
-                           {'now':cutoff,'id':row['id'],'account':account})
-        connection.execute(text("""UPDATE background_jobs SET available_at=:now,updated_at=:now
-            WHERE account=:account AND data_scope='PRODUCTION' AND job_type='drip.release_item'
-              AND payload_json->>'batchId'=:batch AND payload_json->>'itemId'=:item
-              AND payload_json->>'scheduleGeneration'=:generation
-              AND state IN ('PENDING','RETRY_WAIT') AND lease_token IS NULL
-              AND dispatch_lease_token IS NULL AND dispatched_at IS NULL AND available_at>:now"""),
-            {'now':cutoff,'account':account,'batch':batch_id,'item':str(row['id']),
-             'generation':str(batch['schedule_generation'])})
+    if changed:
+        changed_ids = [int(row['id']) for row in changed]
+        changed_id_texts = [str(row['id']) for row in changed]
+        connection.execute(
+            text("UPDATE restart_items SET scheduled_at=:now,version=version+1 WHERE id = ANY(:ids) AND account=:account"),
+            {'now': cutoff, 'ids': changed_ids, 'account': account},
+        )
+        connection.execute(
+            text("""UPDATE background_jobs SET available_at=:now,updated_at=:now
+                WHERE account=:account AND data_scope='PRODUCTION' AND job_type='drip.release_item'
+                  AND payload_json->>'batchId'=:batch AND payload_json->>'itemId' = ANY(:items)
+                  AND payload_json->>'scheduleGeneration'=:generation
+                  AND state IN ('PENDING','RETRY_WAIT') AND lease_token IS NULL
+                  AND dispatch_lease_token IS NULL AND dispatched_at IS NULL AND available_at>:now"""),
+            {'now': cutoff, 'account': account, 'batch': batch_id, 'items': changed_id_texts,
+             'generation': str(batch['schedule_generation'])},
+        )
     preparing = sum(row['status']=='PREPARING' for row in rows)
     status = 'REQUESTED' if changed else 'ALREADY_REQUESTED' if rows else 'NO_ELIGIBLE_ITEMS'
     _event(connection,account=account,actor=actor,event_type='DRIP_IMMEDIATE_DAY_REQUESTED',

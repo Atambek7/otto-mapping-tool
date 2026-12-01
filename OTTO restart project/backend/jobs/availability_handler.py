@@ -81,8 +81,19 @@ def create_availability_executor(
                     raise JobExecutionError("AVAILABILITY_RECONCILIATION_FAILED", retryable=False) from None
                 if recovery.get("idempotentReplay") or recovery.get("status") == "UNKNOWN":
                     # DISPATCHING was converted to UNKNOWN, or a previous
-                    # result already exists. In either case this job must not
-                    # dispatch again.
+                    # result already exists. Queue read-only GET verification so
+                    # uncertain attempts never stall silently.
+                    try:
+                        with engine_provider().begin() as connection:
+                            enqueue_availability_verification_job(
+                                connection,
+                                account=job.account,
+                                operation_id=str(recovery.get("operationId") or ""),
+                                attempt_id=attempt_id,
+                                action=action,
+                            )
+                    except Exception:
+                        pass
                     return
             raise JobExecutionError(error.code, retryable=False) from None
 
@@ -104,6 +115,13 @@ def create_availability_executor(
                     record_availability_result(
                         connection, account=job.account, attempt_id=attempt_id,
                         http_status=None, error_code="AVAILABILITY_WRITE_OUTCOME_UNKNOWN",
+                    )
+                    enqueue_availability_verification_job(
+                        connection,
+                        account=job.account,
+                        operation_id=dispatch["operationId"],
+                        attempt_id=attempt_id,
+                        action=action,
                     )
             except Exception:
                 # A redelivered job will observe DISPATCHING and only mark it
@@ -138,7 +156,7 @@ def create_availability_executor(
                 retry_delay_seconds=delay,
             )
 
-        if recorded.get("status") == "ACCEPTED":
+        if recorded.get("status") in {"ACCEPTED", "UNKNOWN"}:
             try:
                 with engine_provider().begin() as connection:
                     enqueue_availability_verification_job(
@@ -149,7 +167,7 @@ def create_availability_executor(
                         action=action,
                     )
             except Exception:
-                # Non-fatal: the accepted write outcome is already persisted cleanly.
+                # Non-fatal: the write outcome is already persisted cleanly.
                 pass
 
     return execute

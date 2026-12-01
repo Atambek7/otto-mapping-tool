@@ -5,8 +5,11 @@ This module is Restart-owned and has no runtime dependency on OttoFlow.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 from uuid import UUID
+
+_VALID_PROCESSING_TIME_RE = re.compile(r"^(?:DEFAULT|[1-9][0-9]?)$")
 
 DEFAULT_STOCK_QUANTITY = 20
 DEFAULT_PROCESSING_TIME_DAYS = "37"
@@ -159,4 +162,79 @@ def default_fulfillment_reference() -> dict[str, str]:
         "system": "OTTOFLOW",
         "method": "COPIED_ORIGIN_CLASSIFIER",
         "resource": "RESTART_DEFAULTS:ORIGIN_CLASSIFIER_V1",
+    }
+
+
+def _profile_name_for_id(account: str, profile_id: str) -> str | None:
+    profiles = SHIPPING_PROFILES.get(account) or {}
+    for name, known_id in profiles.items():
+        if str(UUID(known_id)) == profile_id:
+            return name
+    return None
+
+
+def resolve_target_fulfillment(
+    *,
+    account: str,
+    target_sku: str,
+    source_sku: str,
+    source_delivery: Mapping[str, Any] | None = None,
+    classification: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Inherit shippingProfile and processingTime from the source EAN while keeping default stock (20).
+
+    Falls back cleanly to origin-classifier defaults when source delivery info is absent or invalid.
+    """
+    normalized_account = str(account or "").strip().upper()
+    fallback = target_fulfillment_for_origin(
+        account=normalized_account,
+        target_sku=target_sku,
+        classification=classification,
+    )
+    normalized_source_sku = str(source_sku or "").strip()
+
+    delivery_inherited = False
+    shipping_profile = fallback["shippingProfile"]
+    shipping_profile_name = fallback["shippingProfileName"]
+    processing_time = fallback["processingTime"]
+    if isinstance(source_delivery, Mapping):
+        delivery_sku = source_delivery.get("sku")
+        if delivery_sku is None or str(delivery_sku).strip() == normalized_source_sku:
+            raw_profile = source_delivery.get("shippingProfileId")
+            if isinstance(raw_profile, str) and raw_profile.strip():
+                try:
+                    inherited_profile = str(UUID(raw_profile.strip()))
+                except (ValueError, TypeError, AttributeError):
+                    inherited_profile = None
+                if inherited_profile:
+                    shipping_profile = inherited_profile
+                    shipping_profile_name = (
+                        _profile_name_for_id(normalized_account, inherited_profile)
+                        or (str(source_delivery.get("shippingProfileName") or "").strip() or "SOURCE_EAN_PROFILE")
+                    )
+                    raw_processing = source_delivery.get("processingTime")
+                    normalized_pt = raw_processing.strip().upper() if isinstance(raw_processing, str) else ""
+                    processing_time = (
+                        normalized_pt if _VALID_PROCESSING_TIME_RE.fullmatch(normalized_pt) else "DEFAULT"
+                    )
+                    delivery_inherited = True
+
+    source_ref = (
+        f"OTTO:/v1/availability/product-delivery-information/{normalized_source_sku}"
+        if delivery_inherited and normalized_source_sku
+        else fallback["sourceRef"]
+    )
+    return {
+        **fallback,
+        "stockQuantity": DEFAULT_STOCK_QUANTITY,
+        "shippingProfile": shipping_profile,
+        "shippingProfileName": shipping_profile_name,
+        "processingTime": processing_time,
+        "source": "OTTO_SOURCE_EAN_FULFILLMENT" if delivery_inherited else fallback["source"],
+        "sourceRef": source_ref,
+        "inheritedFromSourceEan": delivery_inherited,
+        "shippingProfileSource": (
+            "SOURCE_OTTO_DELIVERY_INFORMATION" if delivery_inherited else "OTTOFLOW_ORIGIN_CLASSIFIER"
+        ),
+        "stockQuantitySource": "DEFAULT_STOCK_QUANTITY",
     }

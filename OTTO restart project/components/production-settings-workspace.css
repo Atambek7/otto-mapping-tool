@@ -1,15 +1,23 @@
 .production-settings { max-width: 960px; width: 100%; padding-top: 12px; }
 .production-settings-heading { flex-direction: row; align-items: center; justify-content: space-between; gap: 20px; }
 .production-settings-heading .catalog-action-btn { flex-shrink: 0; }
-.production-settings .catalog-action-btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid #3b4758; border-radius: 8px; background: #1b2230; color: #c5d0de; cursor: pointer; font: inherit; font-size: 12px; }
-.production-settings-field { display: grid; gap: 10px; font-size: 13px; color: #c5d0de; }
-.production-settings-field select { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid #3b4758; border-radius: 8px; background: #1b2230; color: #f3f5f8; font: inherit; }
-.production-settings-note { margin: 0; color: #9aa7b8; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
-.production-settings-account { display: flex; align-items: center; gap: 18px; color: #f3f5f8; font-size: 15px; }
+.production-settings .catalog-action-btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid var(--color-rule); border-radius: 8px; background: var(--color-paper-3); color: var(--color-ink); cursor: pointer; font: inherit; font-size: 12px; transition: border-color 140ms ease, color 140ms ease, background 140ms ease; }
+.production-settings .catalog-action-btn:hover:not(:disabled) { border-color: var(--color-accent); color: var(--color-accent); background: var(--color-accent-soft); }
+.production-settings-field { display: grid; gap: 10px; font-size: 13px; color: var(--color-ink); }
+.production-settings-field select { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var(--color-rule); border-radius: 8px; background: var(--color-paper-3); color: var(--color-ink); font: inherit; }
+.production-settings-field select:focus { border-color: var(--color-accent); outline: none; box-shadow: 0 0 0 2px rgba(var(--accent-glow-rgb), 0.2); }
+.production-settings-note { margin: 0; color: var(--color-ink-2); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.production-settings-account { display: flex; align-items: center; gap: 18px; color: var(--color-ink); font-size: 15px; }
 .production-settings-values { display: grid; gap: 0; margin: 0; font-size: 13px; }
-.production-settings-values > div { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 1.6fr); gap: 20px; padding: 13px 0; border-bottom: 1px solid #293241; }
+.production-settings-values > div { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 1.6fr); gap: 20px; padding: 13px 0; border-bottom: 1px solid var(--color-rule); }
 .production-settings-values > div:last-child { border-bottom: 0; }
-.production-settings-values dt { color: #9aa7b8; }
-.production-settings-values dd { margin: 0; color: #f3f5f8; overflow-wrap: anywhere; line-height: 1.6; }
-.production-settings-status { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; color: #c5d0de; font-size: 13px; }
+.production-settings-values dt { color: var(--color-ink-2); }
+.production-settings-values dd { margin: 0; color: var(--color-ink); overflow-wrap: anywhere; line-height: 1.6; }
+.production-settings-status { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; color: var(--color-ink-2); font-size: 13px; }
+.production-settings-ai-section { display: grid; gap: 10px; margin-top: 14px; }
+.production-settings-ai-label { font-size: 12px; font-weight: 600; color: var(--color-ink); }
+.production-settings-ai-desc { font-size: 11.5px; line-height: 1.45; color: var(--color-ink-2); }
+.production-settings-ai-feedback { margin: 10px 0 0; font-size: 12px; line-height: 1.5; }
+.production-settings-ai-feedback.is-error { color: var(--status-error-ink); }
+.production-settings-ai-feedback.is-ok { color: var(--status-ready-ink); }
 @media (max-width: 600px) { .production-settings-values > div { grid-template-columns: 1fr; gap: 6px; } .production-settings-heading { align-items: flex-start; } }

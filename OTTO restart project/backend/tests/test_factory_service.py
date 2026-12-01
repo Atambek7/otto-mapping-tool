@@ -14,7 +14,7 @@ from sqlalchemy.engine import URL, make_url
 
 from migration_runner import upgrade
 from services.discovery_service import StatusResponseInput, apply_staged_run, create_import_run, stage_status_responses
-from services.factory_service import FactoryService, recalculate_factory
+from services.factory_service import FactoryError, FactoryService, recalculate_factory, set_factories_hidden
 from services.otto_status_service import CODE_3M
 
 
@@ -387,6 +387,115 @@ class FactoryServicePostgresTests(unittest.TestCase):
         self.assertEqual(row[2].isoformat(), completed_at)
         self.assertEqual(history_count, 1)
         self.assertEqual(sum(result.get("opened", 0) for result in results if isinstance(result, dict)), 1)
+
+    def test_hide_and_restore_factories_preserves_state(self) -> None:
+        self.stage_candidate(factory_id="factory-hide-1")
+        self.stage_candidate(factory_id="factory-hide-2")
+
+        with self.engine.begin() as connection:
+            res_hide = set_factories_hidden(connection, account="XL", factory_ids=["factory-hide-1"], hidden=True)
+            self.assertEqual(res_hide["updatedIds"], ["factory-hide-1"])
+            self.assertTrue(res_hide["hidden"])
+
+        with self.engine.connect() as connection:
+            factories = {f["id"]: f for f in FactoryService.list_factories(connection, "XL")}
+        self.assertTrue(factories["factory-hide-1"]["isHidden"])
+        self.assertFalse(factories["factory-hide-2"]["isHidden"])
+
+        with self.engine.begin() as connection:
+            res_show = set_factories_hidden(connection, account="XL", factory_ids=["factory-hide-1"], hidden=False)
+            self.assertFalse(res_show["hidden"])
+
+        with self.engine.connect() as connection:
+            restored = {f["id"]: f for f in FactoryService.list_factories(connection, "XL")}
+        self.assertFalse(restored["factory-hide-1"]["isHidden"])
+
+    def test_work_monitor_filters_active_hidden_and_cancelled_factories(self) -> None:
+        # 1) Untouched factory -> must NOT appear
+        self.stage_candidate(factory_id="wm-untouched")
+
+        # 2) Factory with saved edit -> must appear as PREPARATION
+        _src_ed, ep_ed, _run_ed, _sku_ed = self.stage_candidate(factory_id="wm-edited")
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO restart_product_edits "
+                    "(account, data_scope, candidate_episode_id, title, category, attributes_json, version, created_by, updated_by) "
+                    "VALUES ('XL', 'PRODUCTION', CAST(:ep AS uuid), 'Edited Sofa', 'Sofa', '{}'::jsonb, 1, 'tester', 'tester')"
+                ),
+                {"ep": ep_ed},
+            )
+
+        # 3) Hidden factory with only saved edit -> must NOT appear
+        _src_he, ep_he, _run_he, _sku_he = self.stage_candidate(factory_id="wm-hidden-edited")
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO restart_product_edits "
+                    "(account, data_scope, candidate_episode_id, title, category, attributes_json, version, created_by, updated_by) "
+                    "VALUES ('XL', 'PRODUCTION', CAST(:ep AS uuid), 'Hidden Edit', 'Sofa', '{}'::jsonb, 1, 'tester', 'tester')"
+                ),
+                {"ep": ep_he},
+            )
+            set_factories_hidden(connection, account="XL", factory_ids=["wm-hidden-edited"], hidden=True)
+
+        # 4) Hidden factory WITH ACTIVE Drip batch -> MUST appear as ACTIVE_DRIP (highest priority)
+        self.stage_candidate(factory_id="wm-hidden-active")
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO restart_batches "
+                    "(id, account, period, name, status, item_count, data_scope, factory_id, total_days, "
+                    " local_start_date, daily_time, timezone_name, scheduled_start_at, created_by) "
+                    "VALUES ('batch-wm-active', 'XL', '3M', 'Active Plan', 'ACTIVE', 5, 'PRODUCTION', 'wm-hidden-active', 7, "
+                    " CURRENT_DATE, TIME '08:00:00', 'Europe/Berlin', CURRENT_TIMESTAMP, 'tester')"
+                )
+            )
+            set_factories_hidden(connection, account="XL", factory_ids=["wm-hidden-active"], hidden=True)
+
+        # 5) Factory with ONLY a CANCELLED Drip batch -> must NOT appear
+        self.stage_candidate(factory_id="wm-cancelled-only")
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO restart_batches "
+                    "(id, account, period, name, status, item_count, data_scope, factory_id, total_days, "
+                    " local_start_date, daily_time, timezone_name, scheduled_start_at, created_by) "
+                    "VALUES ('batch-wm-cancelled', 'XL', '3M', 'Cancelled Plan', 'CANCELLED', 3, 'PRODUCTION', 'wm-cancelled-only', 3, "
+                    " CURRENT_DATE, TIME '08:00:00', 'Europe/Berlin', CURRENT_TIMESTAMP, 'tester')"
+                )
+            )
+
+        with self.engine.connect() as connection:
+            monitor = FactoryService.get_work_monitor(connection, "XL")
+
+        ids = [item["id"] for item in monitor["items"]]
+        self.assertEqual(ids, ["wm-hidden-active", "wm-edited"])
+        self.assertEqual(monitor["summary"]["totalInWork"], 2)
+        self.assertEqual(monitor["summary"]["activeDripCount"], 1)
+        self.assertEqual(monitor["summary"]["preparationCount"], 1)
+        self.assertEqual(monitor["items"][0]["workStage"], "ACTIVE_DRIP")
+        self.assertTrue(monitor["items"][0]["isHidden"])
+        self.assertEqual(monitor["items"][1]["workStage"], "PREPARATION")
+        self.assertEqual(monitor["items"][1]["editedCount"], 1)
+
+    def test_record_routed_candidate_preserves_synced_incremental_coverage(self) -> None:
+        from services.factory_service import record_routed_candidate
+
+        src_id, ep_id, run_id, sku = self.stage_candidate(factory_id="fac-sync", run_mode="BASELINE")
+        self.set_verified_coverage(factory_id="fac-sync", run_id=run_id)
+        self.publish_fixture(source_id=src_id, episode_id=ep_id, sku=sku)
+        with self.engine.begin() as connection:
+            before = recalculate_factory(connection, account="XL", factory_id="fac-sync")
+            self.assertEqual(before["status"], "COMPLETE")
+            updated = record_routed_candidate(
+                connection,
+                account="XL",
+                factory_id="fac-sync",
+                preserve_coverage_if_synced=True,
+            )
+        self.assertTrue(updated["coverageFresh"])
+        self.assertEqual(updated["candidateGeneration"], updated["coverageGeneration"])
 
 
 if __name__ == "__main__":

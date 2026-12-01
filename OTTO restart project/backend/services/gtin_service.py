@@ -6,7 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
@@ -81,6 +81,54 @@ def identity_conflict(
             {"ean": ean, "account": account, "operation_id": operation_id},
         ).scalar_one()
     )
+
+
+def identity_conflicts_batch(
+    conn: Connection,
+    eans: Sequence[str],
+    account: str,
+    *,
+    chunk_size: int = 500,
+) -> set[str]:
+    """Batch version of ``identity_conflict`` checking retained identifiers in bounded chunks."""
+    unique_eans = [str(ean) for ean in dict.fromkeys(eans) if ean]
+    if not unique_eans:
+        return set()
+    conflicts: set[str] = set()
+    for offset in range(0, len(unique_eans), chunk_size):
+        chunk = unique_eans[offset : offset + chunk_size]
+        chunk_set = set(chunk)
+        rows = conn.execute(
+            text(
+                """
+                SELECT val FROM (
+                    SELECT aftercool_ean AS val FROM source_products WHERE aftercool_ean = ANY(:eans)
+                    UNION
+                    SELECT aftercool_sku AS val FROM source_products WHERE aftercool_sku = ANY(:eans)
+                    UNION
+                    SELECT new_ean AS val FROM ean_links WHERE new_ean = ANY(:eans)
+                    UNION
+                    SELECT source_ean AS val FROM ean_links WHERE source_ean = ANY(:eans)
+                    UNION
+                    SELECT new_ean AS val FROM restart_operations WHERE new_ean = ANY(:eans)
+                    UNION
+                    SELECT old_ean AS val FROM otto_library WHERE old_ean = ANY(:eans)
+                    UNION
+                    SELECT new_ean AS val FROM otto_library WHERE new_ean = ANY(:eans)
+                    UNION
+                    SELECT old_sku AS val FROM otto_library WHERE old_sku = ANY(:eans)
+                    UNION
+                    SELECT new_sku AS val FROM otto_library WHERE new_sku = ANY(:eans)
+                    UNION
+                    SELECT ean AS val FROM restart_ean_registry WHERE ean = ANY(:eans) AND account <> :account
+                ) matched
+                WHERE val IS NOT NULL
+                """
+            ),
+            {"eans": chunk, "account": account},
+        ).scalars().all()
+        conflicts.update(str(value) for value in rows if str(value) in chunk_set)
+    return conflicts
 
 
 def _artifact_magic_matches(media_type: str, content: bytes) -> bool:

@@ -2,6 +2,7 @@
 
 import React from "react";
 import { Clock } from "lucide-react";
+import { useLocaleText } from "@/features/i18n";
 
 interface DripFeedButtonProps {
   disabled?: boolean;
@@ -19,9 +20,9 @@ export function DripFeedButton({
   className = "",
   onClick,
 }: DripFeedButtonProps) {
+  const { tr } = useLocaleText();
   function handleClick(e: React.MouseEvent<HTMLButtonElement>) {
     e.preventDefault();
-    // На данный момент кнопка ничего не открывает при нажатии
     if (onClick) {
       onClick();
     }
@@ -33,7 +34,7 @@ export function DripFeedButton({
       className={`catalog-action-btn drip-feed-btn ${className}`}
       disabled={disabled}
       onClick={handleClick}
-      title="Drip Feed: планирование постепенной выгрузки (в разработке)"
+      title={tr("Drip Feed: планирование постепенной выгрузки", "Drip Feed: schedule gradual publishing")}
       aria-label="Drip Feed"
     >
       <Clock size={14} className="drip-feed-clock-icon" />

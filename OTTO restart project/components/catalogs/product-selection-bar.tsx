@@ -1,12 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { CatalogBulkAction } from "@/features/catalogs/bulk-actions";
+import { useLocaleText } from "@/features/i18n";
 import {
   Check,
   CheckSquare,
   Clock,
   Database,
+  Image as ImageIcon,
   Loader2,
   RefreshCw,
   SlidersHorizontal,
@@ -22,6 +24,9 @@ interface ProductSelectionBarProps {
   onProductionAction?: (action: CatalogBulkAction) => void;
   selectedCount: number;
   totalCount: number;
+  selectionKey?: string;
+  clickedActions?: Record<string, boolean>;
+  onActionClick?: (actionKey: string) => void;
   onClearSelection: () => void;
   onSelectAll?: () => void;
   onDripFeed?: () => void;
@@ -29,6 +34,8 @@ interface ProductSelectionBarProps {
   onAssignDemoEan?: () => Promise<void> | void;
   onApplyAiTitles?: () => Promise<void> | void;
   onSyncFromOtto: (reportProgress: (current: number, total: number) => void) => Promise<void> | void;
+  onFetchPortalMedia?: () => void;
+  portalMediaBusy?: boolean;
   onApplyAiCategories: () => Promise<void> | void;
   onApplyAiAttributes: () => Promise<void> | void;
 }
@@ -39,6 +46,9 @@ export function ProductSelectionBar({
   onProductionAction,
   selectedCount,
   totalCount,
+  selectionKey,
+  clickedActions: controlledClickedActions,
+  onActionClick,
   onClearSelection,
   onSelectAll,
   onDripFeed,
@@ -46,14 +56,47 @@ export function ProductSelectionBar({
   onAssignDemoEan,
   onApplyAiTitles,
   onSyncFromOtto,
+  onFetchPortalMedia,
+  portalMediaBusy = false,
   onApplyAiCategories,
   onApplyAiAttributes,
 }: ProductSelectionBarProps) {
+  const { isEn, tr } = useLocaleText();
   const [activeTask, setActiveTask] = useState<{
     label: string;
     current: number;
     total: number;
   } | null>(null);
+  const [localClickedActions, setLocalClickedActions] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setLocalClickedActions({});
+  }, [selectionKey]);
+
+  useEffect(() => {
+    if (selectedCount === 0) {
+      setLocalClickedActions({});
+    }
+  }, [selectedCount]);
+
+  const clickedActions = controlledClickedActions ?? localClickedActions;
+
+  function markClicked(actionKey: string) {
+    if (onActionClick) {
+      onActionClick(actionKey);
+      return;
+    }
+    if (controlledClickedActions) return;
+    setLocalClickedActions((prev) => (prev[actionKey] ? prev : { ...prev, [actionKey]: true }));
+  }
+
+  function renderCheck(actionKey: string) {
+    return clickedActions[actionKey] ? (
+      <span className="selection-btn-check" aria-hidden="true">
+        <Check size={12} strokeWidth={3} />
+      </span>
+    ) : null;
+  }
 
   if (selectedCount === 0 && !activeTask) return null;
 
@@ -129,7 +172,10 @@ export function ProductSelectionBar({
               <div className="progress-labels">
                 <span className="progress-action-name">{activeTask.label}</span>
                 <span className="progress-action-sub">
-                  Обработано {activeTask.current} из {activeTask.total} товаров
+                  {tr(
+                    `Обработано ${activeTask.current} из ${activeTask.total} товаров`,
+                    `Processed ${activeTask.current} of ${activeTask.total} products`,
+                  )}
                 </span>
               </div>
             </div>
@@ -148,17 +194,23 @@ export function ProductSelectionBar({
     );
   }
 
-  const itemsWord =
-    selectedCount % 10 === 1 && selectedCount % 100 !== 11
+  const itemsWord = isEn
+    ? selectedCount === 1
+      ? "product"
+      : "products"
+    : selectedCount % 10 === 1 && selectedCount % 100 !== 11
       ? "товар"
       : selectedCount % 10 >= 2 &&
         selectedCount % 10 <= 4 &&
         (selectedCount % 100 < 10 || selectedCount % 100 >= 20)
-      ? "товара"
-      : "товаров";
+        ? "товара"
+        : "товаров";
 
-  const totalWord =
-    totalCount % 10 === 1 && totalCount % 100 !== 11
+  const totalWord = isEn
+    ? totalCount === 1
+      ? "product"
+      : "products"
+    : totalCount % 10 === 1 && totalCount % 100 !== 11
       ? "товара"
       : "товаров";
 
@@ -166,139 +218,210 @@ export function ProductSelectionBar({
     <aside
       className="catalog-selection-bar floating-bar-actions"
       role="region"
-      aria-label="Панель массовых действий над выбранными товарами"
+      aria-label={tr("Панель массовых действий над выбранными товарами", "Bulk actions bar for selected products")}
     >
       <div className="selection-bar-inner">
         {/* Left Side: Circular Badge & Count Label matching Photo 4 */}
         <div className="selection-bar-info">
-          <div className="selection-count-circle" title={`Выбрано ${selectedCount} ${itemsWord}`}>
+          <div className="selection-count-circle" title={`${tr("Выбрано", "Selected")} ${selectedCount} ${itemsWord}`}>
             {selectedCount}
           </div>
 
           <div className="selection-count-text-block">
             <div className="selection-count-headline">
-              Выбрано: <strong>{selectedCount}</strong>
+              {tr("Выбрано:", "Selected:")} <strong>{selectedCount}</strong>
             </div>
             <div className="selection-count-subline">
-              из {totalCount} {totalWord}
+              {tr("из", "of")} {totalCount} {totalWord}
             </div>
           </div>
         </div>
 
         <div className="selection-bar-divider" aria-hidden="true" />
 
-        {/* Right Side: Action Buttons matching Photo 4 (No ,99, No в XL) */}
+        {/* Right Side: Action Buttons in operator workflow order */}
         <div className="selection-bar-actions">
-          {onDripFeed && <button type="button" className="selection-btn btn-action-drip" disabled={disabled} onClick={onDripFeed} title="Создать план Drip Feed для выбранных товаров">
-            <Clock size={14} /> <span>Drip Feed ({selectedCount})</span>
-          </button>}
-          {(demoMode && onAssignDemoEan) || onProductionAction ? (
-            <button
-              type="button"
-              className="selection-btn btn-action-new-ean"
-              disabled={disabled}
-              onClick={() => onProductionAction ? onProductionAction("assign-ean") : onAssignDemoEan && runWithProgress("Назначение условных demo EAN…", onAssignDemoEan)}
-              title={demoMode ? "DEMO: назначить условные коды" : "Назначить выбранным товарам свободные EAN из пула"}
-            >
-              <Tag size={14} className="icon-tag-ean" />
-              <span>Новый EAN ({selectedCount})</span>
-            </button>
-          ) : null}
+          {/* 1. Синхронизация */}
+          <button
+            type="button"
+            className={`selection-btn btn-action-sync${clickedActions["sync"] ? " is-clicked" : ""}`}
+            disabled={disabled}
+            onClick={() => {
+              markClicked("sync");
+              runSyncWithActualProgress(
+                tr("Синхронизация карточек с каталогом OTTO...", "Syncing listings with OTTO catalog..."),
+                onSyncFromOtto
+              );
+            }}
+            title={tr("Синхронизация: подтянуть актуальные данные и категории из каталога OTTO", "Sync: fetch latest data and categories from OTTO catalog")}
+          >
+            <Database size={14} className="icon-db" />
+            <span>{tr("Синхронизация", "Sync")}</span>
+            {renderCheck("sync")}
+          </button>
 
-          {/* Demo-only local actions */}
+          {/* 2. Defaults */}
           {(demoMode || onProductionAction) ? <button
             type="button"
-            className="selection-btn btn-action-defaults"
+            className={`selection-btn btn-action-defaults${clickedActions["defaults"] ? " is-clicked" : ""}`}
             disabled={disabled}
-            onClick={() => onProductionAction ? onProductionAction("defaults") :
-              runWithProgress(
-                "Применение стандартных значений...",
-                onApplyDefaults || (() => {})
-              )
-            }
-            title={demoMode ? "Применить стандартные параметры фабрики и логистики" : "Предложить стандартные характеристики выбранного аккаунта"}
+            onClick={() => {
+              markClicked("defaults");
+              if (onProductionAction) {
+                onProductionAction("defaults");
+              } else {
+                runWithProgress(
+                  tr("Применение стандартных значений...", "Applying default attributes..."),
+                  onApplyDefaults || (() => { })
+                );
+              }
+            }}
+            title={demoMode
+              ? tr("Применить стандартные параметры фабрики и логистики", "Apply default factory and logistics attributes")
+              : tr("Предложить стандартные характеристики выбранного аккаунта", "Propose standard attributes for the selected account")}
           >
             <Zap size={14} className="icon-zap" />
             <span>Defaults</span>
+            {renderCheck("defaults")}
           </button> : null}
 
-          {/* 2. ИИ-название (count) */}
+          {/* 3. AI Атрибуты */}
+          {(demoMode || onProductionAction) ? <button
+            type="button"
+            className={`selection-btn btn-action-ai-attr${clickedActions["ai-attributes"] ? " is-clicked" : ""}`}
+            disabled={disabled}
+            onClick={() => {
+              markClicked("ai-attributes");
+              if (onProductionAction) {
+                onProductionAction("ai-attributes");
+              } else {
+                runWithProgress(
+                  tr("Генерация атрибутов (материал, габариты, цвет) через ИИ...", "Generating attributes (material, dimensions, color) via AI..."),
+                  onApplyAiAttributes
+                );
+              }
+            }}
+            title={tr("Сгенерировать обязательные и рекомендуемые характеристики товаров через ИИ", "Generate required and recommended product attributes via AI")}
+          >
+            <Sparkles size={14} className="icon-sparkles-white" />
+            <span>{tr("AI Атрибуты", "AI Attributes")}</span>
+            {renderCheck("ai-attributes")}
+          </button> : null}
+
+          {/* 4. ИИ-название (count) */}
           {((demoMode && onApplyAiTitles) || onProductionAction) && (
             <button
               type="button"
-              className="selection-btn btn-action-ai-title"
+              className={`selection-btn btn-action-ai-title${clickedActions["ai-title"] ? " is-clicked" : ""}`}
               disabled={disabled}
-              onClick={() => onProductionAction ? onProductionAction("ai-title") : onApplyAiTitles &&
-                runWithProgress(
-                  `Генерация ИИ-названий (≤70 симв.) для ${selectedCount} товаров...`,
-                  onApplyAiTitles
-                )
-              }
-              title="Предложить подготовленные названия OttoRestart в пределах внутреннего лимита 70 символов; потребуется проверка"
+              onClick={() => {
+                markClicked("ai-title");
+                if (onProductionAction) {
+                  onProductionAction("ai-title");
+                } else if (onApplyAiTitles) {
+                  runWithProgress(
+                    tr(`Генерация ИИ-названий (≤70 симв.) для ${selectedCount} товаров...`, `Generating AI titles (≤70 chars) for ${selectedCount} products...`),
+                    onApplyAiTitles
+                  );
+                }
+              }}
+              title={tr("Предложить подготовленные названия OttoRestart в пределах внутреннего лимита 70 символов; потребуется проверка", "Propose OttoRestart titles within 70-char limit; review required")}
             >
               <Sparkles size={14} className="icon-sparkles" />
-              <span>ИИ-название ({selectedCount})</span>
+              <span>{tr("ИИ-название", "AI Title")} ({selectedCount})</span>
+              {renderCheck("ai-title")}
             </button>
           )}
 
-          {/* 3. Синхронизация */}
-          <button
-            type="button"
-            className="selection-btn btn-action-sync"
-            disabled={disabled}
-            onClick={() =>
-              runSyncWithActualProgress(
-                "Синхронизация карточек с каталогом OTTO...",
-                onSyncFromOtto
-              )
-            }
-            title="Синхронизация: подтянуть актуальные данные и категории из каталога OTTO"
-          >
-            <Database size={14} className="icon-db" />
-            <span>Синхронизация</span>
-          </button>
+          {/* 5. Новый EAN (count) */}
+          {(demoMode && onAssignDemoEan) || onProductionAction ? (
+            <button
+              type="button"
+              className={`selection-btn btn-action-new-ean${clickedActions["assign-ean"] ? " is-clicked" : ""}`}
+              disabled={disabled}
+              onClick={() => {
+                markClicked("assign-ean");
+                if (onProductionAction) {
+                  onProductionAction("assign-ean");
+                } else if (onAssignDemoEan) {
+                  runWithProgress(tr("Назначение условных demo EAN…", "Assigning demo EANs…"), onAssignDemoEan);
+                }
+              }}
+              title={demoMode ? tr("DEMO: назначить условные коды", "DEMO: assign placeholder codes") : tr("Назначить выбранным товарам свободные EAN из пула", "Assign available pool EANs to selected products")}
+            >
+              <Tag size={14} className="icon-tag-ean" />
+              <span>{tr("Новый EAN", "New EAN")} ({selectedCount})</span>
+              {renderCheck("assign-ean")}
+            </button>
+          ) : null}
 
-          {/* 4. AI Категории */}
+          {/* 6. AI Категории */}
           {(demoMode || onProductionAction) ? <button
             type="button"
-            className="selection-btn btn-action-ai-cat"
+            className={`selection-btn btn-action-ai-cat${clickedActions["ai-category"] ? " is-clicked" : ""}`}
             disabled={disabled}
-            onClick={() => onProductionAction ? onProductionAction("ai-category") :
-              runWithProgress(
-                "Определение категорий каталога OTTO через ИИ...",
-                onApplyAiCategories
-              )
-            }
-            title="Определить и назначить точную категорию каталога OTTO для выбранных товаров"
+            onClick={() => {
+              markClicked("ai-category");
+              if (onProductionAction) {
+                onProductionAction("ai-category");
+              } else {
+                runWithProgress(
+                  tr("Определение категорий каталога OTTO через ИИ...", "Detecting OTTO catalog categories via AI..."),
+                  onApplyAiCategories
+                );
+              }
+            }}
+            title={tr("Определить и назначить точную категорию каталога OTTO для выбранных товаров", "Detect and assign exact OTTO category for selected products")}
           >
             <Sparkles size={14} className="icon-sparkles-orange" />
-            <span>AI Категории</span>
+            <span>{tr("AI Категории", "AI Categories")}</span>
+            {renderCheck("ai-category")}
           </button> : null}
 
-          {/* 5. AI Атрибуты */}
-          {(demoMode || onProductionAction) ? <button
+          {/* 7. Drip Feed (count) */}
+          {onDripFeed && <button
             type="button"
-            className="selection-btn btn-action-ai-attr"
+            className={`selection-btn btn-action-drip${clickedActions["drip"] ? " is-clicked" : ""}`}
             disabled={disabled}
-            onClick={() => onProductionAction ? onProductionAction("ai-attributes") :
-              runWithProgress(
-                "Генерация атрибутов (материал, габариты, цвет) через ИИ...",
-                onApplyAiAttributes
-              )
-            }
-            title="Сгенерировать обязательные и рекомендуемые характеристики товаров через ИИ"
+            onClick={() => {
+              markClicked("drip");
+              onDripFeed();
+            }}
+            title={tr("Создать план Drip Feed для выбранных товаров", "Create Drip Feed plan for selected products")}
           >
-            <Sparkles size={14} className="icon-sparkles-white" />
-            <span>AI Атрибуты</span>
-          </button> : null}
+            <Clock size={14} /> <span>Drip Feed ({selectedCount})</span>
+            {renderCheck("drip")}
+          </button>}
+
+          {/* Забрать фото из OTTO Portal (Direct OTTO) */}
+          {onFetchPortalMedia && (
+            <button
+              type="button"
+              className={`selection-btn btn-action-portal-media${clickedActions["portal-media"] ? " is-clicked" : ""}`}
+              disabled={disabled || portalMediaBusy}
+              onClick={() => {
+                markClicked("portal-media");
+                onFetchPortalMedia();
+              }}
+              title={tr("Забрать фото из OTTO Portal для выбранных товаров", "Fetch photos from OTTO Portal for selected products")}
+            >
+              {portalMediaBusy ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <ImageIcon size={14} className="icon-portal-media" />
+              )}
+              <span>{tr("Забрать фото из OTTO Portal", "Fetch OTTO Portal Photos")}</span>
+              {renderCheck("portal-media")}
+            </button>
+          )}
 
           {/* Dismiss / Clear Selection Button */}
           <button
             type="button"
             className="selection-close-btn"
             onClick={onClearSelection}
-            title="Снять выбор"
-            aria-label="Снять выбор"
+            title={tr("Снять выбор", "Clear selection")}
+            aria-label={tr("Снять выбор", "Clear selection")}
           >
             <X size={15} />
           </button>

@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import http.client
 import io
 import ipaddress
 import os
@@ -15,7 +16,7 @@ import tempfile
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.request
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 MIN_LONG_SIDE = 1000
 MIN_SHORT_SIDE = 500
@@ -25,6 +26,8 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT_SECONDS = 12.0
+OTTO_ALLOWED_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "TIFF"})
+OTTO_ALLOWED_URL_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".tif", ".tiff"})
 PUBLIC_MEDIA_FILENAME_RE = re.compile(r"^upscaled_(JV|XL)_[a-f0-9]{12}_[a-f0-9]{12}\.jpg$")
 PUBLIC_MEDIA_SUBPATH = "/restart/media"
 IMAGE_NORMALIZER_SYSTEM = "OttoRestart"
@@ -51,12 +54,16 @@ class NormalizedImageResult:
     final_size: tuple[int, int]
     sha256: str | None = None
     filename: str | None = None
+    mirrored: bool = False
+    format_converted: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "sourceUrl": self.source_url,
             "normalizedUrl": self.normalized_url,
             "upscaled": self.upscaled,
+            "mirrored": self.mirrored,
+            "formatConverted": self.format_converted,
             "originalSize": [self.original_size[0], self.original_size[1]],
             "finalSize": [self.final_size[0], self.final_size[1]],
             "sha256": self.sha256,
@@ -89,6 +96,11 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 def validate_remote_image_url(url: str) -> str:
     cleaned = str(url or "").strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ImageNormalizationError(
+            "IMAGE_URL_INVALID",
+            "Image URL must not contain control characters.",
+        )
     parts = urlsplit(cleaned)
     hostname = (parts.hostname or "").strip().casefold()
     if (
@@ -110,7 +122,9 @@ def validate_remote_image_url(url: str) -> str:
     else:
         if _is_forbidden_ip(ip):
             raise ImageNormalizationError("IMAGE_URL_FORBIDDEN", "Private or loopback image hosts are forbidden.")
-    return cleaned
+    encoded_path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    encoded_query = quote(parts.query, safe="=&/:@!$'()*+,;?-._~%")
+    return urlunsplit((parts.scheme, parts.netloc, encoded_path, encoded_query, ""))
 
 
 def _verify_resolved_host_is_public(hostname: str, port: int | None) -> None:
@@ -191,6 +205,11 @@ def _fetch_remote_image_bytes(url: str, *, timeout_seconds: float = DEFAULT_TIME
                 f"Source image returned HTTP {error.code}.",
                 retryable=retryable,
             ) from None
+        except http.client.InvalidURL as error:
+            raise ImageNormalizationError(
+                "IMAGE_URL_INVALID",
+                "Source image URL is malformed.",
+            ) from error
         except urllib.error.URLError as error:
             raise ImageNormalizationError(
                 "IMAGE_SOURCE_UNAVAILABLE",
@@ -284,6 +303,7 @@ def normalize_single_image(
     fetcher: Callable[[str], bytes] | None = None,
     min_long_side: int = MIN_LONG_SIDE,
     min_short_side: int = MIN_SHORT_SIDE,
+    mirror_horizontal: bool = False,
 ) -> NormalizedImageResult:
     normalized_account = str(account or "").strip().upper()
     if normalized_account not in {"JV", "XL"}:
@@ -300,7 +320,8 @@ def normalize_single_image(
     read_bytes = fetcher
     storage_root = Path(storage_dir)
     own_prefix = f"https://{parsed_base.netloc}{PUBLIC_MEDIA_SUBPATH}/"
-    if read_bytes is None and clean_url.startswith(own_prefix):
+    already_local = clean_url.startswith(own_prefix)
+    if read_bytes is None and already_local:
         existing_name = clean_url[len(own_prefix):]
         if PUBLIC_MEDIA_FILENAME_RE.fullmatch(existing_name):
             local_candidate = storage_root / existing_name
@@ -315,9 +336,10 @@ def normalize_single_image(
     if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
         raise ImageNormalizationError("IMAGE_SOURCE_INVALID", "Downloaded image is empty or exceeds size limit.")
 
-    image_cls, _, unidentified_error = _pillow()
+    image_cls, image_ops, unidentified_error = _pillow()
     try:
         with image_cls.open(io.BytesIO(raw_bytes)) as opened:
+            source_format = str(opened.format or "").strip().upper()
             opened.load()
             processed, upscaled, orig_size = ensure_image_min_dimensions(
                 opened,
@@ -326,16 +348,26 @@ def normalize_single_image(
                 target_long_side=min_long_side,
                 target_short_side=min_short_side,
             )
+            apply_mirror = bool(mirror_horizontal and not already_local)
+            source_url_ext = Path(urlsplit(clean_url).path).suffix.lower()
+            unsupported_url_ext = bool(source_url_ext and source_url_ext not in OTTO_ALLOWED_URL_EXTENSIONS)
+            needs_format_conversion = (source_format not in OTTO_ALLOWED_IMAGE_FORMATS) or unsupported_url_ext
+            if apply_mirror:
+                processed = image_ops.mirror(_flatten_to_rgb(processed, image_cls))
+            elif needs_format_conversion or upscaled:
+                processed = _flatten_to_rgb(processed, image_cls)
     except ImageNormalizationError:
         raise
     except (unidentified_error, OSError, ValueError, image_cls.DecompressionBombError) as error:
         raise ImageNormalizationError("IMAGE_CORRUPT_OR_UNREADABLE", "Source URL did not return a readable image.") from error
 
-    if not upscaled:
+    if not upscaled and not apply_mirror and not needs_format_conversion:
         return NormalizedImageResult(
             source_url=clean_url,
             normalized_url=clean_url,
             upscaled=False,
+            mirrored=False,
+            format_converted=False,
             original_size=orig_size,
             final_size=orig_size,
         )
@@ -351,7 +383,9 @@ def normalize_single_image(
     return NormalizedImageResult(
         source_url=clean_url,
         normalized_url=normalized_url,
-        upscaled=True,
+        upscaled=upscaled,
+        mirrored=apply_mirror,
+        format_converted=needs_format_conversion,
         original_size=orig_size,
         final_size=(int(final_size[0]), int(final_size[1])),
         sha256=sha256,
@@ -369,8 +403,10 @@ def normalize_candidate_images(
     min_long_side: int = MIN_LONG_SIDE,
     min_short_side: int = MIN_SHORT_SIDE,
     max_workers: int = 4,
+    mirror_urls: set[str] | frozenset[str] | None = None,
+    skip_unavailable: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Inspect candidate image URLs and upscale only those below OTTO minimum dimensions."""
+    """Inspect candidate image URLs, upscale small images, convert unsupported formats, and mirror when requested."""
     unique_urls: list[str] = []
     seen: set[str] = set()
     for url in urls:
@@ -382,26 +418,43 @@ def normalize_candidate_images(
     if not unique_urls:
         return {}
 
-    def _run_one(target_url: str) -> NormalizedImageResult:
-        return normalize_single_image(
-            account=account,
-            source_url=target_url,
-            public_base_url=public_base_url,
-            storage_dir=storage_dir,
-            fetcher=fetcher,
-            min_long_side=min_long_side,
-            min_short_side=min_short_side,
-        )
+    mirror_set = set(mirror_urls or ())
+
+    def _run_one(target_url: str) -> NormalizedImageResult | ImageNormalizationError:
+        try:
+            return normalize_single_image(
+                account=account,
+                source_url=target_url,
+                public_base_url=public_base_url,
+                storage_dir=storage_dir,
+                fetcher=fetcher,
+                min_long_side=min_long_side,
+                min_short_side=min_short_side,
+                mirror_horizontal=(target_url in mirror_set),
+            )
+        except ImageNormalizationError as error:
+            if not skip_unavailable:
+                raise
+            return error
 
     results: dict[str, dict[str, Any]] = {}
+    first_error: ImageNormalizationError | None = None
     worker_count = max(1, min(max_workers, len(unique_urls)))
     if worker_count == 1:
-        for u in unique_urls:
-            item = _run_one(u)
-            results[item.source_url] = item.as_dict()
-        return results
+        outcomes = [_run_one(orig_url) for orig_url in unique_urls]
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            outcomes = list(pool.map(_run_one, unique_urls))
 
-    with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        for item in pool.map(_run_one, unique_urls):
-            results[item.source_url] = item.as_dict()
+    for orig_url, outcome in zip(unique_urls, outcomes):
+        if isinstance(outcome, ImageNormalizationError):
+            if first_error is None:
+                first_error = outcome
+            continue
+        data = outcome.as_dict()
+        results[orig_url] = data
+        results[outcome.source_url] = data
+
+    if not results and first_error is not None:
+        raise first_error
     return results

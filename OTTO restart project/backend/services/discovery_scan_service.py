@@ -16,9 +16,9 @@ from services.operation_service import OperationError, idempotent_operation_acti
 
 OVERLAP_SECONDS = 48 * 60 * 60
 MAX_INITIAL_WINDOW = timedelta(days=16)
-MAX_SCAN_PAGES = 100
-MAX_SCAN_OBSERVATIONS = 50_000
-MAX_FINAL_APPLY_SECONDS = 120
+MAX_SCAN_PAGES = 200
+MAX_SCAN_OBSERVATIONS = 150_000
+MAX_FINAL_APPLY_SECONDS = 300
 MAX_RECONCILIATION_SKUS = 500
 ACTIVE_RUN_STATES = ("PENDING", "RUNNING", "STAGED", "APPLYING")
 
@@ -312,7 +312,7 @@ def create_known_sku_reconciliation(
 def mark_run_started(connection: Connection, *, account: str, run_id: str) -> Mapping[str, Any]:
     row = connection.execute(
         text(
-            "SELECT id, account, run_type, run_state, window_from, cutoff_at, parameters_json "
+            "SELECT id, account, run_type, run_state, window_from, cutoff_at, parameters_json, coverage_json "
             "FROM import_runs WHERE id=:run_id AND account=:account AND data_scope='PRODUCTION' FOR UPDATE"
         ),
         {"run_id": run_id, "account": account},
@@ -348,7 +348,7 @@ def record_run_progress(
             "total_rows=(SELECT COUNT(*) FROM otto_status_observations "
             "WHERE run_id=:run_id AND account=:account AND data_scope='PRODUCTION') "
             "WHERE id=:run_id AND account=:account AND data_scope='PRODUCTION' "
-            "AND run_state IN ('RUNNING','STAGED')"
+            "AND run_state IN ('RUNNING','STAGED','APPLYING')"
         ),
         {"patch": json.dumps(dict(coverage_patch), separators=(",", ":")), "run_id": run_id, "account": account},
     )

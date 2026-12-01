@@ -140,3 +140,37 @@ test("resolveDripApiFactoryId drops demo direct-otto sentinel for OTTO_DIRECT sc
   assert.equal(utils.resolveDripApiFactoryId("AFTERBUY", "482558"), "482558");
   assert.equal(utils.resolveDripApiFactoryId("AFTERBUY", "direct-otto"), "direct-otto");
 });
+
+test("isBatchPublishedComplete treats 100% published/AWAITING_ONLINE batches as completed instead of running", (t) => {
+  const utils = loadBannerUtils();
+  t.after(utils.cleanup);
+
+  const awaitingOnlineBatch = makeBatch({
+    status: "ACTIVE",
+    itemCount: 1,
+    totalDays: 1,
+    itemGroupCounts: { all: 1, queue: 0, processing: 0, published: 1, errors: 0 },
+  });
+  assert.equal(utils.isBatchPublishedComplete(awaitingOnlineBatch), true);
+  assert.equal(utils.pickBannerBatch([awaitingOnlineBatch]), null);
+
+  const viewModel = utils.buildBatchBannerViewModel(awaitingOnlineBatch);
+  assert.equal(viewModel.statusText, "ЗАВЕРШЁН");
+  assert.equal(viewModel.statusTone, "completed");
+  assert.equal(viewModel.isAnimated, false);
+
+  const awaitingFallback = makeBatch({
+    status: "ACTIVE",
+    itemCount: 2,
+    itemCounts: { AWAITING_ONLINE: 2 },
+  });
+  assert.equal(utils.isBatchPublishedComplete(awaitingFallback), true);
+
+  const stillInQueue = makeBatch({
+    status: "ACTIVE",
+    itemCount: 3,
+    itemGroupCounts: { all: 3, queue: 1, processing: 0, published: 2, errors: 0 },
+  });
+  assert.equal(utils.isBatchPublishedComplete(stillInQueue), false);
+  assert.equal(utils.pickBannerBatch([awaitingOnlineBatch, stillInQueue]).id, stillInQueue.id);
+});

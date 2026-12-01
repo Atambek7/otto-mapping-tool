@@ -33,3 +33,15 @@ export function verifyCsrf(request: NextRequest): boolean {
   return timingSafeEqual(Buffer.from(cookie), Buffer.from(header));
 }
 
+export function isSecureRequest(request: NextRequest): boolean {
+  const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwardedProto === "https") return true;
+  if (forwardedProto === "http") return false;
+  if (request.nextUrl.protocol === "https:") return true;
+  if (process.env.NODE_ENV === "production") {
+    const origins = process.env.OTTORESTART_ALLOWED_ORIGINS?.split(",").map((value) => value.trim()).filter(Boolean) ?? [];
+    if (origins.some((origin) => origin.startsWith("https://"))) return true;
+  }
+  return false;
+}
+

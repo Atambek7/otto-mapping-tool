@@ -319,10 +319,62 @@ class CeleryTransportTests(unittest.TestCase):
             DispatchClaim(job_id=str(uuid4()), lease_token="lease-import", generation=1, job_type="import.process")
         )
         transport.publish_claimed_job(
+            DispatchClaim(job_id=str(uuid4()), lease_token="lease-scan", generation=1, job_type="discovery.scan")
+        )
+        transport.publish_claimed_job(
+            DispatchClaim(job_id=str(uuid4()), lease_token="lease-reconcile", generation=1, job_type="discovery.reconcile")
+        )
+        transport.publish_claimed_job(
+            DispatchClaim(job_id=str(uuid4()), lease_token="lease-enrich", generation=1, job_type="discovery.enrich")
+        )
+        transport.publish_claimed_job(
             DispatchClaim(job_id=str(uuid4()), lease_token="lease-drip", generation=1, job_type="drip.prepare_batch")
         )
         self.assertEqual(recorder.calls[0][1]["queue"], IMPORT_QUEUE)
-        self.assertEqual(recorder.calls[1][1]["queue"], DEFAULT_QUEUE)
+        self.assertEqual(recorder.calls[1][1]["queue"], IMPORT_QUEUE)
+        self.assertEqual(recorder.calls[2][1]["queue"], IMPORT_QUEUE)
+        self.assertEqual(recorder.calls[3][1]["queue"], IMPORT_QUEUE)
+        self.assertEqual(recorder.calls[4][1]["queue"], DEFAULT_QUEUE)
+
+    def test_runtime_app_disposes_engine_after_schema_check_and_on_worker_fork(self):
+        from unittest.mock import patch
+        from celery.signals import worker_process_init
+        from jobs import celery_app as celery_app_module
+
+        events = []
+
+        class FakeEngine:
+            def dispose(self):
+                events.append("dispose")
+
+        fake_engine = FakeEngine()
+        connected = []
+
+        def fake_connect(receiver, **kwargs):
+            connected.append((receiver, kwargs))
+            return receiver
+
+        env = {
+            "OTTORESTART_MODE": "TEST",
+            "OTTORESTART_CELERY_ENABLED": "true",
+            "OTTORESTART_CELERY_BROKER_URL": "redis://localhost:6379/0",
+            "OTTORESTART_DATABASE_URL": "postgresql+psycopg://user:pass@localhost:5432/test",
+        }
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("sqlalchemy.create_engine", return_value=fake_engine),
+            patch("migration_runner.check_schema_head", side_effect=lambda eng: events.append(("check_schema_head", eng))),
+            patch.object(worker_process_init, "connect", side_effect=fake_connect),
+        ):
+            app = celery_app_module._load_runtime_app()
+
+        self.assertIsNotNone(app)
+        self.assertEqual(events, [("check_schema_head", fake_engine), "dispose"])
+        self.assertEqual(len(connected), 1)
+        receiver, kwargs = connected[0]
+        self.assertEqual(kwargs.get("weak"), False)
+        receiver()
+        self.assertEqual(events, [("check_schema_head", fake_engine), "dispose", "dispose"])
 
 
 if __name__ == "__main__":

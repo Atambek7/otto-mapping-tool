@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
+from html import unescape
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
@@ -290,6 +292,17 @@ def build_product_sync_snapshot(
     revision_attributes = _revision_attributes(
         raw_attributes, source_reference=f"OTTO:/v5/products/{context['observed_sku']}"
     )
+    raw_bullets = description.get("bulletPoints")
+    synced_bullets: list[str] = []
+    if isinstance(raw_bullets, list):
+        for raw_item in raw_bullets:
+            if not isinstance(raw_item, str):
+                continue
+            cleaned = " ".join(unescape(re.sub(r"<[^>]*>", " ", raw_item)).split())
+            if cleaned:
+                synced_bullets.append(cleaned)
+            if len(synced_bullets) >= 5:
+                break
 
     try:
         price = price_snapshot_from_sources(
@@ -326,8 +339,9 @@ def build_product_sync_snapshot(
         "sourceEan": str(context["confirmed_ean"]),
         "category": category,
         "attributes": raw_attributes,
+        "bulletPoints": synced_bullets,
         "revisionAttributes": revision_attributes,
-        "ottoProductData": dict(otto_product),
+        "ottoProductData": dict(normalized_product),
         "ottoPricesData": dict(normalized_prices) if isinstance(normalized_prices, Mapping) else {"sku": expected_sku},
         "ottoPriceEvidence": dict(resolved_price["evidence"]),
         "aftercoolIdentity": ({**aftercool_identity, "price_cents": aftercool_price}
@@ -415,6 +429,59 @@ def apply_product_sync_snapshot(
         {"category": snapshot["category"], "attributes": json.dumps(new_data, ensure_ascii=False, separators=(",", ":")),
          "source_id": current["source_product_id"], "account": account},
     )
+
+    # Backfill missing Bullet Point 1..5 into an existing restart_product_edits
+    # row so previously saved edits also receive synchronized OTTO bulletPoints
+    # without overwriting any operator-edited bullet slots.
+    synced_bullets = snapshot.get("bulletPoints")
+    if not isinstance(synced_bullets, list):
+        otto_data = snapshot.get("ottoProductData")
+        desc = otto_data.get("productDescription") if isinstance(otto_data, Mapping) else None
+        raw_b = desc.get("bulletPoints") if isinstance(desc, Mapping) else None
+        synced_bullets = [
+            " ".join(unescape(re.sub(r"<[^>]*>", " ", b)).split())
+            for b in (raw_b if isinstance(raw_b, list) else [])
+            if isinstance(b, str) and b.strip()
+        ][:5]
+    synced_bullets = [str(b).strip() for b in synced_bullets if isinstance(b, str) and str(b).strip()][:5]
+    if synced_bullets:
+        existing_edit = conn.execute(
+            text(
+                "SELECT attributes_json FROM restart_product_edits "
+                "WHERE account=:account AND candidate_episode_id=:candidate_id AND data_scope='PRODUCTION' "
+                "FOR UPDATE"
+            ),
+            {"account": account, "candidate_id": candidate_id},
+        ).mappings().first()
+        if existing_edit is not None:
+            edit_attrs = _json_object(existing_edit.get("attributes_json"))
+            edit_keys_cf = {
+                str(k).strip().casefold(): str(v).strip()
+                for k, v in edit_attrs.items()
+                if str(k).strip() and v is not None and str(v).strip()
+            }
+            updated_edit_attrs = dict(edit_attrs)
+            bullets_changed = False
+            for idx, btext in enumerate(synced_bullets, start=1):
+                slot_name = f"Bullet Point {idx}"
+                if not edit_keys_cf.get(slot_name.casefold()):
+                    updated_edit_attrs[slot_name] = btext
+                    bullets_changed = True
+            if bullets_changed:
+                conn.execute(
+                    text(
+                        "UPDATE restart_product_edits "
+                        "SET attributes_json=CAST(:attributes AS jsonb), "
+                        "version=version+1, updated_by=:actor, updated_at=CURRENT_TIMESTAMP "
+                        "WHERE account=:account AND candidate_episode_id=:candidate_id AND data_scope='PRODUCTION'"
+                    ),
+                    {
+                        "attributes": json.dumps(updated_edit_attrs, ensure_ascii=False),
+                        "actor": actor[:200],
+                        "account": account,
+                        "candidate_id": candidate_id,
+                    },
+                )
 
     revision_result = None
     if operation_id:

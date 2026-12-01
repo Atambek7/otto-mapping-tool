@@ -16,10 +16,15 @@ from typing import Any, Literal, Mapping, Optional, Sequence
 from uuid import uuid4
 
 from sqlalchemy import text
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
 from jobs.service import enqueue_job
-from services.factory_service import begin_observation_reduction, finish_observation_reduction
+from services.factory_service import (
+    _ensure_production_factories,
+    _factory_ids_for_run,
+    begin_observation_reduction,
+    finish_observation_reduction,
+)
 
 from services.otto_status_service import classify_marketplace_status_response
 
@@ -39,6 +44,7 @@ class StatusResponseInput:
     body: Any
     source_product_id: Optional[str] = None
     confirmed_ean: Optional[str] = None
+    identity_conflict: bool = False
 
     @classmethod
     def from_saved_export_record(cls, record: Mapping[str, Any]) -> "StatusResponseInput":
@@ -254,7 +260,7 @@ def stage_status_responses(
                     :reason, :status, :market_place_status, :active, :last_modified,
                     CAST(:errors_json AS jsonb), CAST(:error_codes_json AS jsonb),
                     CAST(:error_titles_json AS jsonb), CAST(:unknown_codes_json AS jsonb),
-                    CAST(:response_json AS jsonb), :response_hash, 'PENDING'
+                    CAST(:response_json AS jsonb), :response_hash, :reduction_status
                 )
                 ON CONFLICT (run_id, requested_sku, response_hash) DO NOTHING
                 RETURNING id
@@ -266,8 +272,8 @@ def stage_status_responses(
                 "sequence_no": sequence_no,
                 "requested_sku": item.requested_sku,
                 "response_sku": response_sku if isinstance(response_sku, str) else None,
-                "source_product_id": item.source_product_id,
-                "confirmed_ean": item.confirmed_ean,
+                "source_product_id": None if item.identity_conflict else item.source_product_id,
+                "confirmed_ean": None if item.identity_conflict else item.confirmed_ean,
                 "moin": body_moin if isinstance(body_moin, str) else None,
                 "http_status": item.http_status,
                 "classification": result.classification,
@@ -283,6 +289,7 @@ def stage_status_responses(
                 "unknown_codes_json": _json_text(list(result.unknown_codes)),
                 "response_json": serialized_body,
                 "response_hash": response_hash,
+                "reduction_status": "IDENTITY_CONFLICT" if item.identity_conflict else "PENDING",
             },
         ).scalar_one_or_none()
         if inserted is None:
@@ -561,15 +568,75 @@ def _reduce_pending_observations(
         ).mappings().all()
         if not batch:
             break
+        skus = list({
+            str(observation["requested_sku"])
+            for observation in batch
+            if observation["classification"] not in {"UNCHECKABLE", "AMBIGUOUS"}
+        })
+        open_episode_skus: set[str] = set()
+        if skus:
+            open_episode_skus = set(
+                connection.execute(
+                    text(
+                        "SELECT DISTINCT observed_sku FROM candidate_episodes "
+                        "WHERE account = :account AND data_scope = 'PRODUCTION' "
+                        "AND episode_state = 'OPEN' AND observed_sku = ANY(:skus)"
+                    ),
+                    {"account": account, "skus": skus},
+                ).scalars().all()
+            )
+
+        bulk_none_ids: list[str] = []
+        bulk_uncheckable_ids: list[str] = []
+        bulk_ambiguous_ids: list[str] = []
+        ep_rows: list[Mapping[str, Any]] = []
         for observation in batch:
             if max_seconds is not None and apply_started is not None and time.monotonic() - apply_started > max_seconds:
                 raise ReductionLimitExceeded("DISCOVERY_APPLY_TIME_LIMIT")
             classification = observation["classification"]
-            if classification in {"UNCHECKABLE", "AMBIGUOUS"}:
-                _record_reduction(connection, observation["id"], classification)
-                counts[classification.lower()] += 1
-                continue
+            if classification == "UNCHECKABLE":
+                bulk_uncheckable_ids.append(str(observation["id"]))
+            elif classification == "AMBIGUOUS":
+                bulk_ambiguous_ids.append(str(observation["id"]))
+            elif classification not in {"EXACT_CODE", "TITLE_ONLY"} and observation["requested_sku"] not in open_episode_skus:
+                # Account reducer is already serialized via ottorestart-factory-apply:{account},
+                # so no concurrent reducer can open an episode for these clear SKUs in this transaction.
+                bulk_none_ids.append(str(observation["id"]))
+            else:
+                ep_rows.append(observation)
 
+        if bulk_uncheckable_ids:
+            connection.execute(
+                text(
+                    "UPDATE otto_status_observations SET reduction_status = 'UNCHECKABLE' "
+                    "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                ),
+                {"ids": bulk_uncheckable_ids},
+            )
+            counts["uncheckable"] += len(bulk_uncheckable_ids)
+        if bulk_ambiguous_ids:
+            connection.execute(
+                text(
+                    "UPDATE otto_status_observations SET reduction_status = 'AMBIGUOUS' "
+                    "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                ),
+                {"ids": bulk_ambiguous_ids},
+            )
+            counts["ambiguous"] += len(bulk_ambiguous_ids)
+        if bulk_none_ids:
+            connection.execute(
+                text(
+                    "UPDATE otto_status_observations SET reduction_status = 'NONE' "
+                    "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                ),
+                {"ids": bulk_none_ids},
+            )
+            counts["no_open_episode"] += len(bulk_none_ids)
+
+        for observation in ep_rows:
+            if max_seconds is not None and apply_started is not None and time.monotonic() - apply_started > max_seconds:
+                raise ReductionLimitExceeded("DISCOVERY_APPLY_TIME_LIMIT")
+            classification = observation["classification"]
             identity = f"{account}:{observation['requested_sku']}"
             connection.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
@@ -645,6 +712,154 @@ def apply_pending_observations(
     return {"observations": sum(counts.values()), **counts}
 
 
+def _mark_run_uncheckable_partial(
+    connection: Connection,
+    *,
+    account: Account,
+    run_id: str,
+    observation_count: int,
+    uncheckable_count: int,
+    strip_snapshot_key: bool = False,
+) -> dict[str, Any]:
+    connection.execute(
+        text(
+            "UPDATE otto_status_observations SET reduction_status = 'UNCHECKABLE' "
+            "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION' "
+            "AND classification = 'UNCHECKABLE'"
+        ),
+        {"run_id": run_id, "account": account},
+    )
+    summary = {
+        "observations": observation_count,
+        "opened": 0,
+        "updated": 0,
+        "closed": 0,
+        "repeated": 0,
+        "stale_or_conflicting": 0,
+        "identity_conflicts": 0,
+        "ambiguous": 0,
+        "uncheckable": uncheckable_count,
+        "no_open_episode": 0,
+        "applied": False,
+    }
+    base_expr = "(coverage_json - '_applyFactoryBefore')" if strip_snapshot_key else "coverage_json"
+    connection.execute(
+        text(
+            f"UPDATE import_runs SET run_state = 'PARTIAL', status = 'COMPLETED', "
+            f"finished_at = CURRENT_TIMESTAMP, coverage_json = {base_expr} || CAST(:coverage AS jsonb) "
+            f"WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION'"
+        ),
+        {"coverage": _json_text(summary), "run_id": run_id, "account": account},
+    )
+    return summary
+
+
+def _finalize_staged_run(
+    connection: Connection,
+    *,
+    run: Mapping[str, Any],
+    account: Account,
+    run_id: str,
+    observation_count: int,
+    factory_before: Mapping[str, set[str]],
+    strip_snapshot_key: bool = False,
+) -> dict[str, Any]:
+    counts = {
+        "observations": observation_count, "opened": 0, "updated": 0, "closed": 0,
+        "repeated": 0, "stale_or_conflicting": 0, "identity_conflicts": 0,
+        "ambiguous": 0, "uncheckable": 0, "no_open_episode": 0,
+    }
+    reduced_rows = connection.execute(
+        text(
+            "SELECT reduction_status, COUNT(*) AS count FROM otto_status_observations "
+            "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION' "
+            "GROUP BY reduction_status"
+        ),
+        {"run_id": run_id, "account": account},
+    ).mappings().all()
+    for row in reduced_rows:
+        key = _REDUCTION_STATUS_TO_COUNT_KEY.get(str(row["reduction_status"] or ""))
+        if key:
+            counts[key] += int(row["count"])
+
+    has_uncheckable = counts["uncheckable"] > 0
+
+    # Every confirmed candidate without a source link receives one durable,
+    # idempotent routing job in the same transaction as episode reduction.
+    # This closes the crash window between detection and Aftercool enrichment.
+    if run["run_type"] in {"INCREMENTAL_SCAN", "KNOWN_SKU_RECONCILIATION"}:
+        pending_routes = connection.execute(
+            text(
+                """
+                SELECT DISTINCT ce.id::text AS episode_id, ce.last_observation_id::text AS observation_id
+                FROM candidate_episodes ce
+                JOIN otto_status_observations obs
+                  ON obs.account = ce.account
+                 AND obs.data_scope = ce.data_scope
+                 AND obs.requested_sku = ce.observed_sku
+                WHERE obs.run_id = :run_id
+                  AND ce.account = :account
+                  AND ce.data_scope = 'PRODUCTION'
+                  AND ce.episode_state = 'OPEN'
+                  AND ce.source_product_id IS NULL
+                  AND ce.classification IN ('EXACT_CODE', 'TITLE_ONLY')
+                  AND ce.routing_state IN ('PENDING', 'ERROR', 'REVIEW')
+                ORDER BY episode_id
+                """
+            ),
+            {"run_id": run_id, "account": account},
+        ).mappings().all()
+        for route in pending_routes:
+            connection.execute(
+                text(
+                    "UPDATE candidate_episodes SET routing_state='PENDING', routing_error_code=NULL, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=:episode_id AND account=:account "
+                    "AND data_scope='PRODUCTION' AND source_product_id IS NULL"
+                ),
+                {"episode_id": route["episode_id"], "account": account},
+            )
+            enqueue_job(
+                connection,
+                account=account,
+                job_type="discovery.enrich",
+                idempotency_key=f"candidate-route:{route['episode_id']}:{route['observation_id']}",
+                payload={"episodeId": route["episode_id"], "observationId": route["observation_id"]},
+                max_attempts=3,
+            )
+
+    summary = {**counts, "applied": True}
+    base_expr = "(coverage_json - '_applyFactoryBefore')" if strip_snapshot_key else "coverage_json"
+    connection.execute(
+        text(
+            f"UPDATE import_runs SET run_state = :run_state, status = 'COMPLETED', "
+            f"finished_at = CURRENT_TIMESTAMP, coverage_json = {base_expr} || CAST(:coverage AS jsonb) "
+            f"WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION'"
+        ),
+        {
+            "run_state": "PARTIAL" if has_uncheckable else "SUCCEEDED",
+            "coverage": _json_text(summary),
+            "run_id": run_id,
+            "account": account,
+        },
+    )
+    coverage_refresh_eligible = (
+        run["run_type"] == "INCREMENTAL_SCAN"
+        and not any(
+            counts[key] > 0
+            for key in ("uncheckable", "ambiguous", "identity_conflicts", "stale_or_conflicting")
+        )
+        and not has_uncheckable
+    )
+    finish_observation_reduction(
+        connection,
+        account=account,
+        run_id=run_id,
+        before=factory_before,
+        coverage_refresh_eligible=coverage_refresh_eligible,
+    )
+    return summary
+
+
 def apply_staged_run(
     connection: Connection,
     account: Account,
@@ -708,36 +923,13 @@ def apply_staged_run(
         uncheckable_count = 0
 
     if uncheckable_count:
-        connection.execute(
-            text(
-                "UPDATE otto_status_observations SET reduction_status = 'UNCHECKABLE' "
-                "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION' "
-                "AND classification = 'UNCHECKABLE'"
-            ),
-            {"run_id": run_id, "account": account},
+        return _mark_run_uncheckable_partial(
+            connection,
+            account=account,
+            run_id=run_id,
+            observation_count=observation_count,
+            uncheckable_count=uncheckable_count,
         )
-        summary = {
-            "observations": observation_count,
-            "opened": 0,
-            "updated": 0,
-            "closed": 0,
-            "repeated": 0,
-            "stale_or_conflicting": 0,
-            "identity_conflicts": 0,
-            "ambiguous": 0,
-            "uncheckable": uncheckable_count,
-            "no_open_episode": 0,
-            "applied": False,
-        }
-        connection.execute(
-            text(
-                "UPDATE import_runs SET run_state = 'PARTIAL', status = 'COMPLETED', "
-                "finished_at = CURRENT_TIMESTAMP, coverage_json = coverage_json || CAST(:coverage AS jsonb) "
-                "WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION'"
-            ),
-            {"coverage": _json_text(summary), "run_id": run_id, "account": account},
-        )
-        return summary
 
     _reduce_pending_observations(
         connection,
@@ -747,96 +939,184 @@ def apply_staged_run(
         max_seconds=max_seconds,
         apply_started=apply_started,
     )
-
-    counts = {
-        "observations": observation_count, "opened": 0, "updated": 0, "closed": 0,
-        "repeated": 0, "stale_or_conflicting": 0, "identity_conflicts": 0,
-        "ambiguous": 0, "uncheckable": 0, "no_open_episode": 0,
-    }
-    reduced_rows = connection.execute(
-        text(
-            "SELECT reduction_status, COUNT(*) AS count FROM otto_status_observations "
-            "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION' "
-            "GROUP BY reduction_status"
-        ),
-        {"run_id": run_id, "account": account},
-    ).mappings().all()
-    for row in reduced_rows:
-        key = _REDUCTION_STATUS_TO_COUNT_KEY.get(str(row["reduction_status"] or ""))
-        if key:
-            counts[key] += int(row["count"])
-
-    has_uncheckable = counts["uncheckable"] > 0
-
-    # Every confirmed candidate without a source link receives one durable,
-    # idempotent routing job in the same transaction as episode reduction.
-    # This closes the crash window between detection and Aftercool enrichment.
-    pending_routes = connection.execute(
-        text(
-            """
-            SELECT ce.id::text AS episode_id, ce.last_observation_id::text AS observation_id
-            FROM candidate_episodes ce
-            JOIN otto_status_observations obs
-              ON obs.id = ce.last_observation_id
-             AND obs.account = ce.account
-             AND obs.data_scope = ce.data_scope
-            WHERE obs.run_id = :run_id
-              AND ce.account = :account
-              AND ce.data_scope = 'PRODUCTION'
-              AND ce.episode_state = 'OPEN'
-              AND ce.source_product_id IS NULL
-              AND ce.classification IN ('EXACT_CODE', 'TITLE_ONLY')
-              AND ce.routing_state IN ('PENDING', 'ERROR', 'REVIEW')
-            ORDER BY ce.id
-            """
-        ),
-        {"run_id": run_id, "account": account},
-    ).mappings().all()
-    for route in pending_routes:
-        connection.execute(
-            text(
-                "UPDATE candidate_episodes SET routing_state='PENDING', routing_error_code=NULL, "
-                "updated_at=CURRENT_TIMESTAMP WHERE id=:episode_id AND account=:account "
-                "AND data_scope='PRODUCTION' AND source_product_id IS NULL"
-            ),
-            {"episode_id": route["episode_id"], "account": account},
-        )
-        enqueue_job(
-            connection,
-            account=account,
-            job_type="discovery.enrich",
-            idempotency_key=f"candidate-route:{route['episode_id']}:{route['observation_id']}",
-            payload={"episodeId": route["episode_id"], "observationId": route["observation_id"]},
-            max_attempts=3,
-        )
-
-    summary = {**counts, "applied": True}
-    connection.execute(
-        text(
-            "UPDATE import_runs SET run_state = :run_state, status = 'COMPLETED', "
-            "finished_at = CURRENT_TIMESTAMP, coverage_json = coverage_json || CAST(:coverage AS jsonb) "
-            "WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION'"
-        ),
-        {
-            "run_state": "PARTIAL" if has_uncheckable else "SUCCEEDED",
-            "coverage": _json_text(summary),
-            "run_id": run_id,
-            "account": account,
-        },
-    )
-    coverage_refresh_eligible = (
-        run["run_type"] == "INCREMENTAL_SCAN"
-        and not any(
-            counts[key] > 0
-            for key in ("uncheckable", "ambiguous", "identity_conflicts", "stale_or_conflicting")
-        )
-        and not has_uncheckable
-    )
-    finish_observation_reduction(
+    return _finalize_staged_run(
         connection,
+        run=run,
         account=account,
         run_id=run_id,
-        before=factory_before,
-        coverage_refresh_eligible=coverage_refresh_eligible,
+        observation_count=observation_count,
+        factory_before=factory_before,
     )
-    return summary
+
+
+def apply_staged_run_batched(
+    engine: Engine,
+    account: Account,
+    run_id: str,
+    *,
+    max_observations: int | None = None,
+    max_seconds: float | None = None,
+    batch_size: int = 1000,
+) -> dict[str, Any]:
+    """Apply staged observations in bounded committed chunks so large runs never exhaust PG locks."""
+    if max_observations is not None and (
+        isinstance(max_observations, bool)
+        or not isinstance(max_observations, int)
+        or max_observations < 1
+    ):
+        raise ValueError("max_observations must be a positive integer")
+    if max_seconds is not None and (not isinstance(max_seconds, (int, float)) or max_seconds <= 0):
+        raise ValueError("max_seconds must be positive")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+
+    apply_started = time.monotonic()
+    with engine.begin() as connection:
+        initial_factory_before = begin_observation_reduction(connection, account=account, run_id=run_id)
+        run = connection.execute(
+            text(
+                """
+                SELECT id, account, run_type, run_mode, run_state, coverage_json
+                FROM import_runs
+                WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION'
+                FOR UPDATE
+                """
+            ),
+            {"run_id": run_id, "account": account},
+        ).mappings().first()
+        if run is None:
+            raise ValueError("run is missing or outside the production account scope")
+        if run["run_state"] in {"SUCCEEDED", "PARTIAL"}:
+            coverage = dict(run["coverage_json"] or {})
+            coverage.pop("_applyFactoryBefore", None)
+            return {**coverage, "already_applied": True}
+        if run["run_state"] not in {"STAGED", "APPLYING"}:
+            raise ValueError("run must be STAGED or APPLYING before observations can be applied")
+
+        observation_count = int(connection.execute(
+            text(
+                "SELECT COUNT(*) FROM otto_status_observations "
+                "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION'"
+            ),
+            {"run_id": run_id, "account": account},
+        ).scalar_one())
+        if max_observations is not None and observation_count > max_observations:
+            raise ReductionLimitExceeded("DISCOVERY_OBSERVATION_LIMIT")
+
+        if run["run_type"] == "INCREMENTAL_SCAN":
+            uncheckable_count = int(connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM otto_status_observations "
+                    "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION' "
+                    "AND classification = 'UNCHECKABLE'"
+                ),
+                {"run_id": run_id, "account": account},
+            ).scalar_one())
+        else:
+            uncheckable_count = 0
+
+        if uncheckable_count:
+            return _mark_run_uncheckable_partial(
+                connection,
+                account=account,
+                run_id=run_id,
+                observation_count=observation_count,
+                uncheckable_count=uncheckable_count,
+                strip_snapshot_key=True,
+            )
+
+        coverage_obj = dict(run["coverage_json"] or {})
+        raw_snapshot = coverage_obj.get("_applyFactoryBefore")
+        if run["run_state"] == "STAGED" or not isinstance(raw_snapshot, Mapping):
+            serialized_before = {
+                factory_id: sorted(episode_ids)
+                for factory_id, episode_ids in initial_factory_before.items()
+            }
+            connection.execute(
+                text(
+                    "UPDATE import_runs SET run_state = 'APPLYING', status = 'PROCESSING', "
+                    "coverage_json = coverage_json || CAST(:patch AS jsonb) "
+                    "WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION'"
+                ),
+                {
+                    "patch": _json_text({"_applyFactoryBefore": serialized_before}),
+                    "run_id": run_id,
+                    "account": account,
+                },
+            )
+            factory_before: dict[str, set[str]] = initial_factory_before
+        else:
+            factory_before = {
+                str(factory_id): {str(ep_id) for ep_id in (episode_ids or ())}
+                for factory_id, episode_ids in raw_snapshot.items()
+            }
+
+    while True:
+        if max_seconds is not None and time.monotonic() - apply_started > max_seconds:
+            raise ReductionLimitExceeded("DISCOVERY_APPLY_TIME_LIMIT")
+        with engine.begin() as connection:
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
+                {"lock_name": f"ottorestart-factory-apply:{account}"},
+            )
+            chunk_ids = [
+                str(value)
+                for value in connection.execute(
+                    text(
+                        "SELECT id FROM otto_status_observations "
+                        "WHERE run_id = :run_id AND account = :account AND data_scope = 'PRODUCTION' "
+                        "AND reduction_status = 'PENDING' "
+                        "ORDER BY sequence_no, observed_at, id LIMIT :limit"
+                    ),
+                    {"run_id": run_id, "account": account, "limit": batch_size},
+                ).scalars().all()
+            ]
+            if not chunk_ids:
+                break
+            run_row = connection.execute(
+                text(
+                    "SELECT id, account, run_type, run_mode, run_state FROM import_runs "
+                    "WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION' FOR UPDATE"
+                ),
+                {"run_id": run_id, "account": account},
+            ).mappings().one()
+            _reduce_pending_observations(
+                connection,
+                run_row,
+                account,
+                run_id,
+                observation_ids=chunk_ids,
+                max_seconds=max_seconds,
+                apply_started=apply_started,
+            )
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
+            {"lock_name": f"ottorestart-factory-apply:{account}"},
+        )
+        run = connection.execute(
+            text(
+                "SELECT id, account, run_type, run_mode, run_state, coverage_json "
+                "FROM import_runs WHERE id = :run_id AND account = :account AND data_scope = 'PRODUCTION' FOR UPDATE"
+            ),
+            {"run_id": run_id, "account": account},
+        ).mappings().one()
+        if run["run_state"] in {"SUCCEEDED", "PARTIAL"}:
+            coverage = dict(run["coverage_json"] or {})
+            coverage.pop("_applyFactoryBefore", None)
+            return {**coverage, "already_applied": True}
+        all_factory_ids = sorted(
+            set(factory_before) | set(_factory_ids_for_run(connection, account, run_id))
+        )
+        _ensure_production_factories(connection, account, all_factory_ids)
+        complete_before = {fid: set(factory_before.get(fid, set())) for fid in all_factory_ids}
+        return _finalize_staged_run(
+            connection,
+            run=run,
+            account=account,
+            run_id=run_id,
+            observation_count=observation_count,
+            factory_before=complete_before,
+            strip_snapshot_key=True,
+        )

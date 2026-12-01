@@ -171,6 +171,37 @@ class CandidateEnrichmentPostgresTests(unittest.TestCase):
         self.assertEqual(episode_after["factory_id"], "factory-1")
         self.assertEqual(factory, 1)
 
+    def test_file_import_does_not_enqueue_discovery_enrich(self) -> None:
+        now = datetime(2026, 11, 9, 12, tzinfo=timezone.utc)
+        status = {
+            "sku": "4066381333932",
+            "status": "REJECTED",
+            "marketPlaceStatus": "REJECTED",
+            "lastModified": "2026-11-09T10:00:00Z",
+            "errors": [{"code": "602016 - Nonseller"}],
+        }
+        with self.engine.begin() as connection:
+            run_id = create_import_run(
+                connection,
+                "XL",
+                "FILE_IMPORT",
+                "BASELINE",
+                source_filename="baseline.xlsx",
+                cutoff_at=now,
+                parameters={"test": True},
+            )
+            stage_status_responses(
+                connection,
+                "XL",
+                run_id,
+                [StatusResponseInput(requested_sku="4066381333932", http_status=200, body=status)],
+            )
+            apply_staged_run(connection, "XL", run_id)
+            jobs = connection.execute(
+                text("SELECT COUNT(*) FROM background_jobs WHERE job_type='discovery.enrich' AND account='XL'")
+            ).scalar_one()
+        self.assertEqual(jobs, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,14 +34,15 @@ def _candidate(conn: Connection, account: str, candidate_id: str, *, lock: bool 
 
 def _read(conn: Connection, account: str, candidate_id: str) -> dict[str, Any] | None:
     row = conn.execute(text(
-        "SELECT title, category, attributes_json, version, updated_by, updated_at "
+        "SELECT title, category, attributes_json, price_cents, version, updated_by, updated_at "
         "FROM restart_product_edits WHERE account=:account AND candidate_episode_id=:id "
         "AND data_scope='PRODUCTION'"
     ), {"id": candidate_id, "account": account}).mappings().first()
     if row is None:
         return None
     return {"title": row["title"], "category": row["category"], "attributes": row["attributes_json"],
-            "version": row["version"], "updatedBy": row["updated_by"], "updatedAt": row["updated_at"].isoformat()}
+            "priceCents": row["price_cents"], "version": row["version"],
+            "updatedBy": row["updated_by"], "updatedAt": row["updated_at"].isoformat()}
 
 
 def get_product_edit(conn: Connection, *, account: str, candidate_id: str) -> dict[str, Any]:
@@ -51,7 +52,8 @@ def get_product_edit(conn: Connection, *, account: str, candidate_id: str) -> di
 
 def save_product_edit(conn: Connection, *, account: str, candidate_id: str, expected_version: int,
                       title: str, category: str, attributes: dict[str, str], actor: str,
-                      preparation_item_id: int | None = None) -> dict[str, Any]:
+                      preparation_item_id: int | None = None,
+                      price_cents: int | None = None, update_price: bool = False) -> dict[str, Any]:
     if preparation_item_id is not None and (type(preparation_item_id) is not int or preparation_item_id <= 0):
         raise OperationError("PREPARATION_ITEM_MISMATCH", "The automatic title edit is not bound to a valid preparation item.")
     candidate_id = _candidate(conn, account, candidate_id, lock=True)
@@ -127,15 +129,30 @@ def save_product_edit(conn: Connection, *, account: str, candidate_id: str, expe
                     if canonical and not is_forbidden_warranty_attribute(canonical):
                         filtered_attributes[canonical] = attr_val
                 clean_attributes = filtered_attributes
+    if update_price:
+        if price_cents is not None and (type(price_cents) is not int or price_cents <= 0):
+            raise OperationError("INVALID_PRICE", "Manual price must be a positive integer in cents.")
+        next_price_cents = price_cents
+    else:
+        next_price_cents = current.get("priceCents") if current else None
     conn.execute(text(
         "INSERT INTO restart_product_edits "
-        "(account,candidate_episode_id,title,category,attributes_json,created_by,updated_by) "
-        "VALUES (:account,:id,:title,:category,CAST(:attributes AS jsonb),:actor,:actor) "
+        "(account,candidate_episode_id,title,category,attributes_json,price_cents,created_by,updated_by) "
+        "VALUES (:account,:id,:title,:category,CAST(:attributes AS jsonb),:price_cents,:actor,:actor) "
         "ON CONFLICT (account,candidate_episode_id) DO UPDATE SET "
         "title=EXCLUDED.title, category=EXCLUDED.category, attributes_json=EXCLUDED.attributes_json, "
+        "price_cents=EXCLUDED.price_cents, "
         "version=restart_product_edits.version+1, updated_by=EXCLUDED.updated_by, updated_at=CURRENT_TIMESTAMP"
     ), {"account": account, "id": candidate_id, "title": title.strip(), "category": clean_category,
-        "attributes": json.dumps(clean_attributes, ensure_ascii=False), "actor": actor})
+        "attributes": json.dumps(clean_attributes, ensure_ascii=False),
+        "price_cents": next_price_cents, "actor": actor})
+    if preparation_item_id is None:
+        conn.execute(text(
+            "UPDATE candidate_episodes "
+            "SET seen_at = COALESCE(seen_at, CURRENT_TIMESTAMP), "
+            "    seen_by = COALESCE(seen_by, :actor) "
+            "WHERE id = :id AND account = :account AND data_scope = 'PRODUCTION' AND seen_at IS NULL"
+        ), {"id": candidate_id, "account": account, "actor": str(actor or "operator").strip()[:200]})
     edit = _read(conn, account, candidate_id)
     revision = None
     if operation is not None:
@@ -294,6 +311,29 @@ def _append_saved_edit_revision(
         if usable_refs:
             add_source_attribute(name, item.get("value"), usable_refs[0], str(item.get("origin") or "OTTO_SOURCE"))
 
+    from services.logistics_formatter import (
+        is_placeholder_attribute_value,
+        normalize_schema_attribute,
+        validate_numeric_attribute_value,
+    )
+    schema_by_cf = {
+        str(item.get("name") or "").strip().casefold(): item
+        for item in schema_attrs if isinstance(item, dict) and str(item.get("name") or "").strip()
+    }
+    numeric_types = {"INTEGER", "FLOAT", "DOUBLE", "DECIMAL", "NUMBER"}
+
+    def _normalize_attr_value(canonical_name: str, raw_val: str) -> str | None:
+        if is_placeholder_attribute_value(raw_val):
+            return None
+        spec = schema_by_cf.get(canonical_name.casefold())
+        if not spec:
+            return raw_val.strip() or None
+        attr_type = str(spec.get("type") or "").strip().upper()
+        if attr_type in numeric_types:
+            return validate_numeric_attribute_value(raw_val, spec)
+        normalized = normalize_schema_attribute(raw_val, spec)
+        return str(normalized).strip() or None
+
     confirmations = [{"field": "category", "value": selected_category, "sourceRef": operator_ref,
                       "basis": review_basis, "reviewedBy": actor[:200]}]
     if selected_title["strategy"] == "OPERATOR_EDIT":
@@ -310,37 +350,50 @@ def _append_saved_edit_revision(
             continue
         if is_forbidden_warranty_attribute(canonical):
             continue
-        attribute_map[canonical] = {"name": canonical, "value": value,
+        normalized_val = _normalize_attr_value(canonical, value)
+        if not normalized_val:
+            attribute_map.pop(canonical, None)
+            continue
+        attribute_map[canonical] = {"name": canonical, "value": normalized_val,
                                     "sourceRefs": [operator_ref], "origin": "MANUAL"}
-        confirmations.append({"field": f"attribute:{canonical}", "value": value, "sourceRef": operator_ref,
+        confirmations.append({"field": f"attribute:{canonical}", "value": normalized_val, "sourceRef": operator_ref,
                              "basis": review_basis, "reviewedBy": actor[:200]})
-    attributes = [item for name, item in attribute_map.items()
-                  if name.strip() and item["value"].strip() and not is_forbidden_warranty_attribute(name)]
+    # Normalize any inherited source attributes as well so payload matches QC schema rules.
+    normalized_attributes: list[dict[str, Any]] = []
+    for name, item in attribute_map.items():
+        if not name.strip() or is_forbidden_warranty_attribute(name):
+            continue
+        if item.get("origin") != "MANUAL":
+            norm_val = _normalize_attr_value(name, str(item.get("value") or ""))
+            if not norm_val:
+                continue
+            item = {**item, "value": norm_val}
+        if item["value"].strip():
+            normalized_attributes.append(item)
+    attributes = normalized_attributes
     images = content.get("images") if isinstance(content.get("images"), list) else []
+    from services.categories_repo import BULLET_POINT_ATTR_SET
+    from services.preparation_service import _truncate_description, merge_bullet_points
+
+    non_otto_attr_names = {"marke", "brandid", "brand id", *BULLET_POINT_ATTR_SET}
     confirmed_facts = [
         f"{item['name']}: {item['value']}"
         for item in attributes
-        if item["name"].strip().casefold() not in {"marke", "brandid", "brand id"}
+        if item["name"].strip().casefold() not in non_otto_attr_names
     ]
     raw_description = product_description.get("description") if isinstance(product_description, dict) else None
     if isinstance(raw_description, str):
         raw_description = " ".join(unescape(re.sub(r"<[^>]*>", " ", raw_description)).split())
     else:
         raw_description = ""
-    target_text = raw_description or (
-        f"{prepared_title}. " + "; ".join(confirmed_facts[:5])
-        if prepared_title and confirmed_facts else ""
+    target_text = _truncate_description(
+        raw_description or (
+            f"{prepared_title}. " + "; ".join(confirmed_facts[:5])
+            if prepared_title and confirmed_facts else ""
+        )
     )
     raw_bullets = product_description.get("bulletPoints") if isinstance(product_description, dict) else None
-    if isinstance(raw_bullets, list):
-        preserved_bullets = [
-            " ".join(unescape(re.sub(r"<[^>]*>", " ", item)).split())
-            for item in raw_bullets if isinstance(item, str) and item.strip()
-        ]
-        preserved_bullets = [item for item in preserved_bullets if item]
-    else:
-        preserved_bullets = []
-    target_bullets = preserved_bullets or confirmed_facts[:5]
+    target_bullets = merge_bullet_points(raw_bullets, attributes, fallback_facts=confirmed_facts, max_count=5)
     content.update({"title": prepared_title, "sourceTitle": source_title,
                     "titlePreparation": {"strategy": selected_title["strategy"],
                                          "sourceLength": selected_title["sourceLength"],
@@ -365,7 +418,7 @@ def _append_saved_edit_revision(
         "attributes": [{"name": item["name"],
                         "values": [part.strip() for part in item["value"].split(";") if part.strip()],
                         "additional": False}
-                        for item in attributes if item["name"].strip().casefold() not in {"marke", "brandid", "brand id"}],
+                        for item in attributes if item["name"].strip().casefold() not in non_otto_attr_names],
     })
     product_payload["productDescription"] = target_description
     if any(product_payload.get(field) != target_sku for field in ("productReference", "sku", "ean")):
@@ -396,9 +449,28 @@ def _append_saved_edit_revision(
             return parsed if isinstance(parsed, list) else []
         return []
 
+    price_snapshot = obj(current["price_snapshot_json"])
+    edit_price_cents = edit.get("priceCents")
+    if type(edit_price_cents) is int and edit_price_cents > 0:
+        from services.preparation_service import manual_price_snapshot
+        prior_otto_cents = price_snapshot.get("ottoStandardPriceCents")
+        prior_aftercool_cents = price_snapshot.get("aftercoolStartPriceCents")
+        prior_std_amount = price_snapshot.get("standardPriceAmount")
+        price_snapshot = manual_price_snapshot(
+            edit_price_cents,
+            otto_price_cents=prior_otto_cents if type(prior_otto_cents) is int else None,
+            aftercool_price_cents=prior_aftercool_cents if type(prior_aftercool_cents) is int else None,
+            standard_amount=prior_std_amount if isinstance(prior_std_amount, str) else None,
+        )
+        pricing = obj(product_payload.get("pricing"))
+        pricing["standardPrice"] = {"amount": int(price_snapshot["targetPriceCents"]) / 100, "currency": "EUR"}
+        pricing["msrp"] = {"amount": int(price_snapshot["uvpPriceCents"]) / 100, "currency": "EUR"}
+        product_payload["pricing"] = pricing
+        payload["priceCents"] = price_snapshot["targetPriceCents"]
+        content["ottoProductPayload"] = product_payload
     result = append_operation_revision(
         conn, account=account, operation_id=str(operation["id"]), expected_version=int(operation["version"]),
-        source_snapshot=source, content=content, price_snapshot=obj(current["price_snapshot_json"]),
+        source_snapshot=source, content=content, price_snapshot=price_snapshot,
         fulfillment_snapshot=obj(current["fulfillment_snapshot_json"]),
         gtin_evidence_ids=json_list(current["gtin_evidence_ids_json"]), payload=payload, actor=actor,
     )

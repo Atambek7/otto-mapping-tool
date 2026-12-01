@@ -76,6 +76,56 @@ class AvailabilityHandlerTests(unittest.TestCase):
             executor(bad_job)
         self.assertEqual(bad_raised.exception.code, "INVALID_AVAILABILITY_VERIFY_JOB")
 
+    def test_verification_exhausted_unknown_mismatch_triggers_single_auto_retry(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from services.availability_service import record_availability_verification_exhausted
+
+        attempt_id = "00000000-0000-4000-8000-000000000010"
+        operation_id = "00000000-0000-4000-8000-000000000020"
+        attempt = {
+            "id": attempt_id,
+            "operation_id": operation_id,
+            "action": "QUANTITY",
+            "target_sku": "SKU-1",
+            "status": "UNKNOWN",
+        }
+        conn = MagicMock()
+        with (
+            patch("services.availability_service._resolve_attempt_row", return_value=(attempt, {}, {})),
+            patch("services.availability_service._next_manual_retry_number", return_value=1),
+            patch("services.availability_service.retry_rejected_availability_step") as retry_mock,
+            patch("services.availability_service._record_event"),
+        ):
+            res = record_availability_verification_exhausted(
+                conn, account="JV", attempt_id=attempt_id, error_code="OTTO_AVAILABILITY_VALUE_MISMATCH"
+            )
+        self.assertEqual(res, {"autoRetried": True})
+        retry_mock.assert_called_once()
+
+        with (
+            patch("services.availability_service._resolve_attempt_row", return_value=(attempt, {}, {})),
+            patch("services.availability_service._next_manual_retry_number", return_value=1),
+            patch("services.availability_service.retry_rejected_availability_step") as retry_mock_404,
+            patch("services.availability_service._record_event"),
+        ):
+            res_404 = record_availability_verification_exhausted(
+                conn, account="JV", attempt_id=attempt_id, error_code="HTTP_404"
+            )
+        self.assertEqual(res_404, {"autoRetried": True})
+        retry_mock_404.assert_called_once()
+
+        with (
+            patch("services.availability_service._resolve_attempt_row", return_value=(attempt, {}, {})),
+            patch("services.availability_service._next_manual_retry_number", return_value=2),
+            patch("services.availability_service.retry_rejected_availability_step") as retry_mock_2,
+            patch("services.availability_service._record_event"),
+        ):
+            res_2 = record_availability_verification_exhausted(
+                conn, account="JV", attempt_id=attempt_id, error_code="OTTO_AVAILABILITY_VALUE_MISMATCH"
+            )
+        self.assertEqual(res_2, {"autoRetried": False})
+        retry_mock_2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

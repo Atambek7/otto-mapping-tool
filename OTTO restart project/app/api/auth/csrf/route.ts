@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifySessionToken, SESSION_COOKIE, SESSION_TTL_SECONDS } from "@/features/auth/session";
-import { CSRF_COOKIE, createCsrfToken } from "@/features/auth/csrf";
+import { CSRF_COOKIE, createCsrfToken, isSecureRequest } from "@/features/auth/csrf";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -30,7 +30,7 @@ export async function GET(request: NextRequest) {
     httpOnly: true,
     path: "/restart",
     sameSite: "strict",
-    secure: request.nextUrl.protocol === "https:",
+    secure: isSecureRequest(request),
     maxAge: SESSION_TTL_SECONDS,
   });
   return response;

@@ -577,10 +577,14 @@ function DemoDripQueueModal({
                       <div className="drip-queue-img-box">
                         {item.displayImage ? (
                           <img
+                            key={item.displayImage}
                             src={item.displayImage}
                             alt={item.displayTitle}
                             className="drip-queue-thumb"
                             loading="lazy"
+                            onLoad={(e) => {
+                              (e.target as HTMLElement).style.display = "";
+                            }}
                             onError={(e) => {
                               (e.target as HTMLElement).style.display = "none";
                             }}

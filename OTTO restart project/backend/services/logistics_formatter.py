@@ -90,6 +90,14 @@ def validate_and_normalize_ai_attribute(value: Any, spec: Mapping[str, Any]) -> 
     normalized = str(value).strip()[:500]
     if not normalized:
         return None
+    from services.categories_repo import BULLET_POINT_ATTR_SET
+    spec_name = str(spec.get("name") or "").strip().casefold()
+    if spec_name in BULLET_POINT_ATTR_SET:
+        from services.ai_service import contains_prohibited_environmental_claim
+        bullet = " ".join(normalized.split())[:180].strip()
+        if not bullet or contains_prohibited_environmental_claim(bullet):
+            return None
+        return bullet
     attr_type = str(spec.get("type") or "").strip().upper()
     if attr_type in _NUMERIC_SCHEMA_TYPES:
         normalized = validate_numeric_attribute_value(normalized, spec)
@@ -276,10 +284,40 @@ def _build_logistics(
         ],
     }
 
+def _sanitize_otto_logistics(raw_logistics: Mapping[str, Any]) -> dict[str, Any]:
+    """Ensure inherited OTTO packingUnits have valid positive integer dimensions and weight."""
+    raw_units = raw_logistics.get("packingUnits")
+    clean_units: list[dict[str, int]] = []
+    if isinstance(raw_units, list):
+        for unit in raw_units:
+            if not isinstance(unit, Mapping):
+                continue
+            w = _parse_dimension_value(unit.get("width"))
+            h = _parse_dimension_value(unit.get("height"))
+            l = _parse_dimension_value(unit.get("length"))
+            wt = _parse_dimension_value(unit.get("weight"))
+            clean_units.append({
+                "weight": int(round(wt)) if wt and wt >= 1 else 1,
+                "width": int(round(w)) if w and w >= 1 else 10,
+                "height": int(round(h)) if h and h >= 1 else 10,
+                "length": int(round(l)) if l and l >= 1 else 10,
+            })
+    if not clean_units:
+        return {
+            "packingUnitCount": DEFAULT_PACKING_UNIT_COUNT,
+            "packingUnits": [{"weight": 1, "width": 10, "height": 10, "length": 10}],
+        }
+    return {
+        **dict(raw_logistics),
+        "packingUnitCount": len(clean_units),
+        "packingUnits": clean_units,
+    }
+
+
 def build_logistics(product, aftercool, attributes):
     aftercool = aftercool or {}
     if isinstance(product.get('logistics'),dict) and product['logistics'].get('packingUnits'):
-        return dict(product['logistics']), {'strategy':'OTTO_SOURCE'}
+        return _sanitize_otto_logistics(product['logistics']), {'strategy':'OTTO_SOURCE'}
     merkmale=parse_custom_item_specifics(aftercool.get('custom_item_specifics') or aftercool.get('CustomItemSpecifics'))
     data=_build_logistics(aftercool,{'attributes':attributes},merkmale)
     evidence={'strategy':'OTTOFLOW_FORMATTER','attributes':dict(attributes),'characteristics':merkmale,

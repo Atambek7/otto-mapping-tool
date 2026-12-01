@@ -38,7 +38,8 @@ import type {
   RestartLibraryLinkStatus,
 } from "@/features/api/types";
 import { useRestartTimezone } from "@/features/state/restart-timezone";
-import { useTranslation } from "@/features/i18n";
+import { useLocaleText, useTranslation, type SupportedLanguage } from "@/features/i18n";
+import { presentRestartEvent } from "@/features/catalogs/event-presenter";
 
 const api = new RestartApiClient();
 
@@ -51,7 +52,12 @@ export interface LibraryFilters {
 
 const EMPTY_FILTERS: LibraryFilters = { status: "all", factory: "all", operation: "all", period: "all" };
 
+function isTimurNov2025Link(item: RestartLibraryLink): boolean {
+  return item.historicalSource === "TIMUR_NOV_2025_RELAUNCH";
+}
+
 function publicationTone(item: RestartLibraryLink): string {
+  if (isTimurNov2025Link(item) && !item.operationId) return "neutral";
   if (item.onlineConfirmed) return "online";
   if (item.publicationState === "PROCESSING_CONFIRMED_AWAITING_ONLINE") return "pending";
   const state = `${item.publicationState} ${item.operationStatus ?? ""}`.toUpperCase();
@@ -62,6 +68,7 @@ function publicationTone(item: RestartLibraryLink): string {
 }
 
 function publicationLabel(item: RestartLibraryLink, t: (key: string) => string): string {
+  if (isTimurNov2025Link(item) && !item.operationId) return "Тимуровские ноябрь 2025";
   if (item.onlineConfirmed) return t("library.stateOnline");
   if (item.publicationState === "PROCESSING_CONFIRMED_AWAITING_ONLINE") return t("library.statePublishedAwaitingOnline");
   const state = `${item.publicationState} ${item.operationStatus ?? ""}`.toUpperCase();
@@ -107,7 +114,7 @@ export function exportLibraryLinks(items: RestartLibraryLink[], account: Restart
     ["OTTO EAN", (item) => item.newEan],
     ["OTTO SKU", (item) => item.targetSku],
     ["Link status", (item) => item.linkStatus],
-    ["Publication state", (item) => item.publicationState],
+    ["Publication state", (item) => isTimurNov2025Link(item) && !item.operationId ? "Тимуровские ноябрь 2025" : item.publicationState],
     ["Operation status", (item) => item.operationStatus],
     ["Operation ID", (item) => item.operationId],
     ["Attempt", (item) => item.attemptNumber],
@@ -145,6 +152,7 @@ export function LibrarySummaryCards({
   loading: boolean;
 }) {
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
   const online = items.filter((item) => item.onlineConfirmed).length;
   const drafts = items.filter((item) => publicationTone(item) === "draft").length;
   const other = Math.max(items.length - online - drafts, 0);
@@ -212,6 +220,7 @@ export function LibraryToolbar({
   showLinkFilters: boolean;
 }) {
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
 
   return <div className="library-toolbar">
     <div className="library-toolbar-heading">
@@ -252,6 +261,7 @@ export function LibraryControls({
   onFiltersChange: (next: LibraryFilters) => void;
 }) {
   const { t } = useTranslation();
+  const { tr } = useLocaleText();
   const factories = useMemo(() => {
     if (factoryOptions) return factoryOptions.map(({ id, name }) => [id,name] as [string,string]);
     const values = new Map<string, string>();
@@ -278,7 +288,7 @@ export function LibraryControls({
         <button type="button" className="library-reset-filters" onClick={() => onFiltersChange(EMPTY_FILTERS)}><Filter size={14} />{t("library.resetFilters")}</button>
       </div> : null}
     </div>
-    {showLinkFilters ? <p className="library-filter-scope">{`Показано ${visibleCount} записей · аккаунт ${account} · фильтры и экспорт применяются ко всей выборке`}</p> : null}
+    {showLinkFilters ? <p className="library-filter-scope">{tr(`Показано ${visibleCount} записей · аккаунт ${account} · фильтры и экспорт применяются ко всей выборке`, `Showing ${visibleCount} records · account ${account} · filters and export apply to the full selection`)}</p> : null}
   </>;
 }
 
@@ -425,7 +435,8 @@ export function LibraryLinksTable({
   emptyDescription: string;
   onClearFilters: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const lang: SupportedLanguage = i18n.language === "en" ? "en" : "ru";
   const { formatDate } = useRestartTimezone();
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [eventCache, setEventCache] = useState<Record<string, RestartEvent[]>>({});
@@ -445,7 +456,7 @@ export function LibraryLinksTable({
     setEventErrors((previous) => ({ ...previous, [cacheKey]: "" }));
     try {
       const queries = [...new Set([item.operationId, item.id].filter((value): value is string => Boolean(value)))];
-      const pages = await Promise.all(queries.map((query) => api.listEvents(account, { page: 1, pageSize: 50, query })));
+      const pages = await Promise.all(queries.map((query) => api.listEvents(account, { page: 1, pageSize: 50, query, view: "all" })));
       const uniqueEvents = new Map<string, RestartEvent>();
       for (const page of pages) for (const event of page.items) uniqueEvents.set(event.id, event);
       const orderedEvents = [...uniqueEvents.values()].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
@@ -462,7 +473,7 @@ export function LibraryLinksTable({
   }
 
   return <div className="restart-table-wrap library-table-wrap"><table className="restart-table library-table library-operations-table">
-    <thead><tr><th>{t("library.colSourceProduct")}</th><th>{t("library.colFactory")}</th><th>{t("library.colSourceEan")}</th><th>{t("library.colTargetEan")}</th><th>{t("library.colOperationRevision")}</th><th>{t("library.colInitialAvailability")}</th><th>{t("library.colOnlineEvidence")}</th><th><span className="library-visually-hidden">{t("library.details")}</span></th></tr></thead>
+    <thead><tr><th>{t("library.colSourceProduct")}</th><th>{t("library.colFactory")}</th><th>{t("library.colSourceEan")}</th><th>{t("library.colTargetEan")}</th><th>{t("library.colOperationRevision")}</th><th>{t("library.colOnlineEvidence")}</th><th><span className="library-visually-hidden">{t("library.details")}</span></th></tr></thead>
     <tbody>{items.map((item) => {
       const cacheKey = `${account}:${item.id}`;
       const isExpanded = expandedId === cacheKey;
@@ -474,7 +485,7 @@ export function LibraryLinksTable({
       const stock = item.availability?.stock;
       const delivery = item.availability?.delivery;
       const onlineLabel = confirmed ? t("library.evidenceConfirmed") : latest ? t("library.evidencePending") : t("library.evidenceMissing");
-      return <LibraryLinkRows key={item.id} item={item} isExpanded={isExpanded} imageUrl={imageUrl} events={events} steps={steps} confirmed={confirmed} latest={latest} stock={stock} delivery={delivery} onlineLabel={onlineLabel} loadingEvents={loadingEventsFor === cacheKey} eventError={eventErrors[cacheKey]} formatDate={formatDate} onToggle={() => void toggleDetails(item)} availabilityWriteEnabled={availabilityWriteEnabled} workingAction={workingAction} onRetryAvailability={onRetryAvailability} onVerifyAvailability={onVerifyAvailability} onResolveAvailability={onResolveAvailability} onRecheckOnline={onRecheckOnline} onShowOperationHistory={onShowOperationHistory} onHoverImage={(url, title, ean, rect) => setImgPreview({ url, name: title, ean, rect })} onLeaveImage={() => setImgPreview(null)} t={t} />;
+      return <LibraryLinkRows key={item.id} item={item} isExpanded={isExpanded} imageUrl={imageUrl} events={events} steps={steps} confirmed={confirmed} latest={latest} stock={stock} delivery={delivery} onlineLabel={onlineLabel} loadingEvents={loadingEventsFor === cacheKey} eventError={eventErrors[cacheKey]} formatDate={formatDate} onToggle={() => void toggleDetails(item)} availabilityWriteEnabled={availabilityWriteEnabled} workingAction={workingAction} onRetryAvailability={onRetryAvailability} onVerifyAvailability={onVerifyAvailability} onResolveAvailability={onResolveAvailability} onRecheckOnline={onRecheckOnline} onShowOperationHistory={onShowOperationHistory} onHoverImage={(url, title, ean, rect) => setImgPreview({ url, name: title, ean, rect })} onLeaveImage={() => setImgPreview(null)} t={t} lang={lang} />;
     })}</tbody>
   </table>
   <ImageHoverPreview preview={imgPreview} />
@@ -506,6 +517,7 @@ function LibraryLinkRows({
   onHoverImage,
   onLeaveImage,
   t,
+  lang,
 }: {
   item: RestartLibraryLink;
   isExpanded: boolean;
@@ -531,14 +543,13 @@ function LibraryLinkRows({
   onHoverImage: (url: string, title: string | undefined, ean: string | undefined, rect: HoverImagePreviewState["rect"]) => void;
   onLeaveImage: () => void;
   t: (key: string, options?: any) => string;
+  lang: SupportedLanguage;
 }) {
   const timelineStateText: Record<TimelineState, string> = { done: t("library.stepDone"), current: t("library.stepCurrent"), pending: t("library.stepPending"), failed: t("library.stepFailed") };
   const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
   const canZoomImage = Boolean(imageUrl && imageUrl !== failedImageUrl);
   const canRecheckOnline = Boolean(item.operationId && item.processingConfirmed && !item.onlineConfirmed);
   const recheckWorking = Boolean(item.operationId && workingAction === `${item.operationId}:ONLINE_RECHECK`);
-  const stockVerified = Boolean(stock?.verified || stock?.manualResolution === "APPLIED");
-  const deliveryVerified = Boolean(delivery?.verified || delivery?.manualResolution === "APPLIED");
   return <>
     <tr className={`library-product-row${isExpanded ? " is-expanded" : ""}`}>
       <td><div className="library-product-cell">
@@ -556,46 +567,75 @@ function LibraryLinkRows({
           } : undefined}
           onMouseLeave={canZoomImage ? onLeaveImage : undefined}
         >{canZoomImage ? <img src={imageUrl!} alt="" loading="lazy" onError={() => { setFailedImageUrl(imageUrl); onLeaveImage(); }} /> : <ImageIcon size={19} aria-hidden="true" />}</div>
-        <div className="library-product-copy"><strong title={item.title ?? undefined}>{item.title || item.aftercoolProductId || item.sourceProductId}</strong><small>{item.account} · {item.sourceType} · SKU {item.aftercoolSku ?? "—"}</small></div>
+        <div className="library-product-copy">
+          <strong title={item.title ?? undefined}>{item.title || item.aftercoolProductId || item.sourceProductId}</strong>
+          <small>
+            {item.account} · {item.sourceType} · SKU {item.aftercoolSku ?? "—"}
+            {item.oldPriceCents != null
+              ? ` · ${lang === "en" ? "Old price" : "Старая цена"}: ${(item.oldPriceCents / 100).toFixed(2).replace(".", ",")} €`
+              : ""}
+          </small>
+        </div>
       </div></td>
       <td><span className="library-secondary-value">{item.factoryName ?? item.factoryId ?? "—"}</span></td>
       <td><code className="library-ean-value" title={item.sourceEan}>{item.sourceEan}</code></td>
       <td><code className="library-ean-value is-target" title={item.newEan}>{item.newEan}</code><small className="library-cell-subline">SKU {item.targetSku ?? t("library.targetSkuNotConfirmed")}</small></td>
       <td><StatusBadge item={item} t={t} /><small className="library-cell-subline">{t("library.attemptNumber")} {item.attemptNumber ?? "—"} · {t("library.revisionNumber")} {item.revisionNumber ?? "—"}</small><small className="library-cell-subline library-mono-subline" title={item.operationId ?? undefined}>{item.operationId ? `#${item.operationId.slice(0, 8)}` : t("library.operationNotCreated")}</small></td>
-      <td><div className="library-availability-summary"><span className={stockVerified ? "is-verified" : undefined}><PackageCheck size={13} />{t("library.stock")}: {stockVerified ? t("library.availabilityShortVerified") : stock?.status ?? "—"}</span><span className={deliveryVerified ? "is-verified" : undefined}><Truck size={13} />{t("library.delivery")}: {deliveryVerified ? t("library.availabilityShortVerified") : delivery?.status ?? "—"}</span></div></td>
       <td><span className={`library-evidence-badge is-${confirmed ? "confirmed" : latest ? "pending" : "missing"}`}>{confirmed ? <CheckCircle2 size={14} /> : latest ? <Clock3 size={14} /> : <AlertCircle size={14} />}{onlineLabel}</span>{confirmed ? <small className="library-cell-subline">{formatDate(confirmed.checkedAt)}</small> : latest ? <small className="library-cell-subline">{latest.marketPlaceStatus ?? t("library.marketplaceStatusMissing")} · {latest.identityVerified ? t("library.skuConfirmed") : t("library.skuMismatch")}</small> : null}{canRecheckOnline ? <button type="button" className="library-secondary-button library-inline-recheck" disabled={Boolean(workingAction)} onClick={() => onRecheckOnline(item.operationId!)}><RefreshCw size={12} className={recheckWorking ? "spin" : ""} />{recheckWorking ? t("library.onlineRecheckPending") : t("library.onlineRecheck")}</button> : null}</td>
       <td><button type="button" className="library-expand-button" aria-expanded={isExpanded} aria-label={`${isExpanded ? t("library.collapseDetails") : t("library.expandDetails")}: ${item.title ?? item.newEan}`} onClick={onToggle}>{isExpanded ? <ChevronDown size={17} /> : <ChevronRight size={17} />}</button></td>
     </tr>
-    {isExpanded ? <tr className="library-details-row"><td colSpan={8}>
+    {isExpanded ? <tr className="library-details-row"><td colSpan={7}>
       <div className="library-details-panel">
         <section className="library-timeline-section">
-          <div className="library-details-heading"><div><FileClock size={16} /><h3>{t("library.operationTimeline")}</h3></div><span>{events.length} {t("library.timelineEvents")}</span></div>
+          <div className="library-details-heading"><div><FileClock size={18} /><h3>{t("library.operationTimeline")}</h3></div><span>{events.length} {t("library.timelineEvents")}</span></div>
           {loadingEvents ? <div className="library-inline-loading"><i />{t("library.loadingEvents")}</div> : null}
-          {eventError ? <div className="library-inline-error" role="alert"><AlertCircle size={14} />{eventError}</div> : null}
+          {eventError ? <div className="library-inline-error" role="alert"><AlertCircle size={15} />{eventError}</div> : null}
           <ol className="library-timeline">{steps.map((step) => <li key={step.id} className={`is-${step.state}`}>
             <span className="library-timeline-marker" aria-label={timelineStateText[step.state]}><StepIcon state={step.state} /></span>
-            <div><strong>{step.label}</strong><small>{step.at ? formatDate(step.at) : step.state === "current" ? timelineStateText.current : timelineStateText[step.state]}</small>{step.detail ? <small className="library-timeline-detail">{step.detail}</small> : null}</div>
+            <div><strong>{step.label}</strong><small className="library-timeline-date">{step.at ? formatDate(step.at) : step.state === "current" ? timelineStateText.current : timelineStateText[step.state]}</small>{step.detail ? <small className="library-timeline-detail">{step.detail}</small> : null}</div>
           </li>)}</ol>
-          {events.length ? <details className="library-event-disclosure"><summary>{t("library.rawEvents", { count: events.length })}<ChevronDown size={14} /></summary><div>{events.map((event) => <article key={event.id}><span className="library-event-dot" /><div><strong>{event.summary}</strong><small>{event.eventType} · {event.entityType} {event.entityId}</small></div><time>{formatDate(event.createdAt)}</time></article>)}</div></details> : null}
         </section>
-        <aside className="library-revision-section">
-          <div className="library-details-heading"><div><Layers3 size={16} /><h3>{t("library.revisionInformation")}</h3></div></div>
-          <dl className="library-revision-list">
-            <div><dt><FileText size={14} />{t("library.revisionNumber")}</dt><dd>{item.revisionNumber ?? "—"}</dd></div>
-            <div><dt><Activity size={14} />{t("library.operationLabel")}</dt><dd title={item.operationId ?? undefined}>{item.operationId ?? t("library.operationNotCreated")}</dd></div>
-            <div><dt><Clock3 size={14} />{t("library.updatedAt")}</dt><dd>{formatDate(events[0]?.createdAt ?? item.createdAt)}</dd></div>
-            <div><dt><ShieldCheck size={14} />{t("library.recordStatus")}</dt><dd><LinkStatusBadge status={item.linkStatus} t={t} /></dd></div>
-            <div><dt><Database size={14} />{t("library.sourceRecord")}</dt><dd title={item.sourceProductId}>{item.sourceProductId}</dd></div>
-          </dl>
+        <div className="library-revision-section">
+          <section className="library-revision-meta-card">
+            <div className="library-details-heading"><div><Layers3 size={18} /><h3>{t("library.revisionInformation")}</h3></div></div>
+            <dl className="library-revision-list">
+              <div><dt><FileText size={15} />{t("library.revisionNumber")}</dt><dd>{item.revisionNumber ?? "—"}</dd></div>
+              <div><dt><Activity size={15} />{t("library.operationLabel")}</dt><dd className="library-mono-value" title={item.operationId ?? undefined}>{item.operationId ?? t("library.operationNotCreated")}</dd></div>
+              <div><dt><Clock3 size={15} />{t("library.updatedAt")}</dt><dd>{formatDate(events[0]?.createdAt ?? item.createdAt)}</dd></div>
+              <div><dt><ShieldCheck size={15} />{t("library.recordStatus")}</dt><dd><LinkStatusBadge status={item.linkStatus} t={t} /></dd></div>
+              <div><dt><Database size={15} />{t("library.sourceRecord")}</dt><dd className="library-mono-value" title={item.sourceProductId}>{item.sourceProductId}</dd></div>
+            </dl>
+            {item.operationId ? <div className="library-revision-actions">
+              {canRecheckOnline ? <button type="button" className="library-secondary-button" disabled={Boolean(workingAction)} onClick={() => onRecheckOnline(item.operationId!)}><RefreshCw size={14} className={recheckWorking ? "spin" : ""} />{recheckWorking ? t("library.onlineRecheckPending") : t("library.onlineRecheck")}</button> : null}
+              <button type="button" className="library-history-link" onClick={() => onShowOperationHistory(item.operationId!)}><Archive size={15} />{t("library.openFullHistory")}</button>
+            </div> : null}
+          </section>
           <div className="library-availability-details">
             <AvailabilityCard title={t("library.stockStep")} icon="stock" value={stock} formatDate={formatDate} action="QUANTITY" operationId={item.operationId} enabled={availabilityWriteEnabled} workingAction={workingAction} onRetry={onRetryAvailability} onVerify={onVerifyAvailability} onResolve={onResolveAvailability} t={t} />
             <AvailabilityCard title={t("library.deliveryStep")} icon="delivery" value={delivery} formatDate={formatDate} action="DELIVERY_INFORMATION" operationId={item.operationId} enabled={availabilityWriteEnabled} workingAction={workingAction} onRetry={onRetryAvailability} onVerify={onVerifyAvailability} onResolve={onResolveAvailability} t={t} />
           </div>
-          {item.operationId ? <div className="library-revision-actions">
-            {canRecheckOnline ? <button type="button" className="library-secondary-button" disabled={Boolean(workingAction)} onClick={() => onRecheckOnline(item.operationId!)}><RefreshCw size={13} className={recheckWorking ? "spin" : ""} />{recheckWorking ? t("library.onlineRecheckPending") : t("library.onlineRecheck")}</button> : null}
-            <button type="button" className="library-history-link" onClick={() => onShowOperationHistory(item.operationId!)}><Archive size={14} />{t("library.openFullHistory")}</button>
-          </div> : null}
-        </aside>
+        </div>
+        {events.length ? <details className="library-event-disclosure"><summary><span>{t("library.rawEvents", { count: events.length })}</span><ChevronDown size={16} /></summary><div className="library-event-list">{events.map((event) => {
+          const presented = presentRestartEvent(event, lang);
+          const metaLine = [
+            presented.context.eanLabel,
+            presented.context.factoryLabel,
+            presented.context.batchLabel && presented.context.batchLabel !== presented.context.factoryLabel ? presented.context.batchLabel : null,
+            presented.context.actorLabel,
+          ].filter(Boolean).join(" · ");
+          return <article key={event.id} className={`is-tone-${presented.tone}`}>
+            <span className={`library-event-dot is-tone-${presented.tone}`} title={presented.technicalHint} />
+            <div>
+              <div className="library-event-headline">
+                <strong>{presented.title}</strong>
+                <span className={`library-history-type-pill is-tone-${presented.tone}`} title={presented.technicalHint}>{presented.badge}</span>
+              </div>
+              {presented.subtitle ? <small className="library-event-subtitle">{presented.subtitle}</small> : null}
+              <small className="library-event-context" title={presented.technicalHint}>{metaLine || presented.technicalHint}</small>
+            </div>
+            <time>{formatDate(event.createdAt)}</time>
+          </article>;
+        })}</div></details> : null}
       </div>
     </td></tr> : null}
   </>;

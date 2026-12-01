@@ -134,6 +134,11 @@ def _link_item(row: Any) -> dict[str, Any]:
 
     fulfillment_snapshot = _json_object(row["fulfillment_snapshot_json"])
     target_fulfillment = _json_object(fulfillment_snapshot.get("target"))
+    price_snapshot = _json_object(row.get("price_snapshot_json"))
+    raw_old_price = price_snapshot.get("baseCents") or row.get("original_price_cents")
+    old_price_cents = int(raw_old_price) if isinstance(raw_old_price, (int, float)) and raw_old_price > 0 else None
+    raw_target_price = price_snapshot.get("targetPriceCents")
+    target_price_cents = int(raw_target_price) if isinstance(raw_target_price, (int, float)) and raw_target_price > 0 else None
     publication_state = row["publication_state"]
 
     return {
@@ -163,6 +168,9 @@ def _link_item(row: Any) -> dict[str, Any]:
         "latestMarketplaceObservation": latest,
         "processingConfirmed": processed,
         "onlineConfirmed": online,
+        "historicalSource": row.get("historical_source_label"),
+        "oldPriceCents": old_price_cents,
+        "targetPriceCents": target_price_cents,
         "availability": {
             "stock": _availability_item(row, "QUANTITY", target_fulfillment),
             "delivery": _availability_item(row, "DELIVERY_INFORMATION", target_fulfillment),
@@ -174,7 +182,7 @@ _LINK_SELECT = f"""
     SELECT l.id AS link_id, l.account, l.source_product_id, l.source_ean, l.new_ean,
            l.status AS link_status, l.created_at AS linked_at,
            p.source_type, p.aftercool_product_id, p.aftercool_sku, p.factory_id,
-           p.factory_name, p.original_title,
+           p.factory_name, p.original_title, p.original_price_cents,
            COALESCE(
              CASE WHEN jsonb_typeof(revision.content_json->'images') = 'array'
                   THEN NULLIF(revision.content_json->'images'->0->>'url', '') END,
@@ -185,6 +193,7 @@ _LINK_SELECT = f"""
            op.target_sku, op.submission_state, op.online_observation_id, op.current_revision_number,
            {operation_publication_state_sql()} AS publication_state,
            revision.fulfillment_snapshot_json,
+           revision.price_snapshot_json,
            availability.actions AS availability_actions,
            availability_errors.actions AS availability_errors,
            publication_processing.id AS processing_event_id,
@@ -196,10 +205,13 @@ _LINK_SELECT = f"""
            publication_marketplace.requested_sku AS current_marketplace_requested_sku,
            publication_marketplace.response_sku AS current_marketplace_response_sku,
            publication_marketplace.marketplace_status AS current_marketplace_status,
-           publication_marketplace.observed_at AS current_marketplace_observed_at
+           publication_marketplace.observed_at AS current_marketplace_observed_at,
+           hm.source_label AS historical_source_label
     FROM ean_links l
     JOIN source_products p ON p.id = l.source_product_id
       AND p.account = l.account AND p.data_scope = 'PRODUCTION'
+    LEFT JOIN historical_ean_mappings hm ON hm.account = l.account
+      AND hm.data_scope = l.data_scope AND hm.new_ean = l.new_ean
     LEFT JOIN restart_operations op ON op.id = l.operation_id
       AND op.account = l.account AND op.data_scope = 'PRODUCTION'
     LEFT JOIN LATERAL (

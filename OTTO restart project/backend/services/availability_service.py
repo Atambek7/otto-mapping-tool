@@ -300,7 +300,11 @@ def retry_rejected_availability_step(
         and attempt["error_code"] == "MANUAL_CONFIRMED_NOT_APPLIED"
         and manually_confirmed_not_applied is not None
     )
-    if not confirmed_rejection and not confirmed_manual_rejection:
+    confirmed_verification_rejection = (
+        attempt["status"] == "REJECTED"
+        and attempt["error_code"] in {"OTTO_AVAILABILITY_VALUE_MISMATCH", "HTTP_404"}
+    )
+    if not confirmed_rejection and not confirmed_manual_rejection and not confirmed_verification_rejection:
         raise AvailabilityError("AVAILABILITY_RETRY_REQUIRES_CONFIRMED_REJECTION", "Only an explicitly rejected or manually confirmed not-applied action can be retried.")
     if attempt["payload_hash"].strip() != _canonical_hash(expected_payload):
         raise AvailabilityError("AVAILABILITY_PAYLOAD_CONFLICT", "Retry payload differs from the immutable fulfillment revision.")
@@ -1041,13 +1045,43 @@ def record_availability_verification_exhausted(
     account: str,
     attempt_id: str,
     error_code: str,
-) -> None:
-    attempt, _row, _payloads = _resolve_attempt_row(conn, account=account, attempt_id=attempt_id, lock=False)
+) -> dict[str, Any]:
+    attempt, _row, _payloads = _resolve_attempt_row(conn, account=account, attempt_id=attempt_id, lock=True)
+    normalized_account = str(account).strip().upper()
     safe_code = error_code if _SAFE_CODE.fullmatch(str(error_code or "")) else "OTTO_AVAILABILITY_VERIFY_FAILED"
+    auto_retried = False
+    if attempt["status"] == "UNKNOWN" and safe_code in {"OTTO_AVAILABILITY_VALUE_MISMATCH", "HTTP_404"}:
+        conn.execute(
+            text(
+                "UPDATE availability_attempts SET status='REJECTED', error_code=:code, "
+                "completed_at=COALESCE(completed_at, CURRENT_TIMESTAMP) "
+                "WHERE id=:id AND account=:account AND data_scope='PRODUCTION' AND status='UNKNOWN'"
+            ),
+            {"id": str(attempt["id"]), "account": normalized_account, "code": safe_code},
+        )
+        if _next_manual_retry_number(
+            conn,
+            account=normalized_account,
+            operation_id=str(attempt["operation_id"]),
+            action=str(attempt["action"]),
+        ) <= 1:
+            try:
+                retry_rejected_availability_step(
+                    conn,
+                    account=normalized_account,
+                    operation_id=str(attempt["operation_id"]),
+                    action=str(attempt["action"]),
+                    actor="system:otto-availability-auto-retry",
+                )
+                auto_retried = True
+            except AvailabilityError:
+                auto_retried = False
     _record_event(
-        conn, account=str(account).strip().upper(), actor="system:otto-availability-verify",
+        conn, account=normalized_account, actor="system:otto-availability-verify",
         event_type="OTTO_AVAILABILITY_VERIFY_NEEDS_REVIEW", entity_type="RESTART_OPERATION",
         entity_id=str(attempt["operation_id"]), summary="Automatic OTTO availability GET verification could not confirm application",
         metadata={"attemptId": str(attempt["id"]), "action": str(attempt["action"]),
-                  "targetSku": attempt["target_sku"], "errorCode": safe_code, "published": False},
+                  "targetSku": attempt["target_sku"], "errorCode": safe_code,
+                  "autoRetried": auto_retried, "published": False},
     )
+    return {"autoRetried": auto_retried}

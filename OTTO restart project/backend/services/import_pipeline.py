@@ -877,6 +877,9 @@ def _persist_source_product(
                 "id": row["id"], "account": account,
             },
         )
+        _attach_historical_ean_link_best_effort(
+            connection, account=account, source_product_id=str(row["id"]), candidate_ean=ean,
+        )
         return str(row["id"])
 
     source_sku = source.get("sku") if source_type in {"AFTERBUY", "AFTERCOOL"} else sku
@@ -902,7 +905,34 @@ def _persist_source_product(
             "run_id": run_id,
         },
     )
+    _attach_historical_ean_link_best_effort(
+        connection, account=account, source_product_id=source_product_id, candidate_ean=source_ean or ean,
+    )
     return source_product_id
+
+
+def _attach_historical_ean_link_best_effort(
+    connection: Connection,
+    *,
+    account: str,
+    source_product_id: str,
+    candidate_ean: str | None,
+) -> None:
+    if not candidate_ean:
+        return
+    try:
+        from services.historical_ean_service import materialize_historical_ean_link_for_product
+
+        with connection.begin_nested():
+            materialize_historical_ean_link_for_product(
+                connection,
+                account=account,
+                source_product_id=source_product_id,
+                candidate_ean=candidate_ean,
+            )
+    except Exception:
+        # Never block product routing if historical table is unavailable or a pool conflict occurs.
+        pass
 
 
 def _resolve_import_row(

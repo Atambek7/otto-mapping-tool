@@ -1,13 +1,17 @@
+"use client";
+
 import Link from "next/link";
 import Image from "next/image";
 import { ChevronDown, Layers } from "lucide-react";
+import { useLocaleText } from "@/features/i18n";
 import logoRed from "@/components/demo/images/otto-logo_red.png";
 import logoBrown from "@/components/demo/images/otto_log_brown.png";
 
 export function ProductSwitcher() {
+  const { tr } = useLocaleText();
   return (
     <details className="product-switcher product-switcher-centered" suppressHydrationWarning>
-      <summary aria-label="Выбрать продукт">
+      <summary aria-label={tr("Выбрать продукт", "Switch product")}>
         <div className="product-brand-center">
           <div className="product-logo-wrap">
             <Image
@@ -49,11 +53,11 @@ export function ProductSwitcher() {
               height={19}
             />
           </span>
-          <span><strong>OttoRestart</strong><small>Управление Restart 3/12M</small></span>
+          <span><strong>OttoRestart</strong><small>{tr("Управление Restart 3/12M", "Restart 3/12M Management")}</small></span>
         </Link>
         <a href="/dashboard" className="product-choice">
           <span className="product-choice-logo"><Layers size={15} /></span>
-          <span><strong>OttoFlow</strong><small>Операции и экспорт</small></span>
+          <span><strong>OttoFlow</strong><small>{tr("Операции и экспорт", "Operations & Export")}</small></span>
         </a>
       </div>
     </details>

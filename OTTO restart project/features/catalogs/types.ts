@@ -30,6 +30,9 @@ export interface CatalogServerFilters {
   status?: string;
   category?: string;
   titleOver70: boolean;
+  newOnly?: boolean;
+  publication?: "all" | "hide" | "only";
+  pinNew?: boolean;
   sortBy?: "name" | "ean" | "price" | "category" | "status";
   sortDir: "asc" | "desc";
 }
@@ -119,6 +122,12 @@ export interface CatalogProductItem {
   operationId?: string;
   operationStatus?: string;
   operationVersion?: number;
+  onlineMarketplaceStatus?: string | null;
+  ottoShopUrl?: string | null;
+  firstDetectedAt?: string | null;
+  seenAt?: string | null;
+  isNew?: boolean;
+  operatorActions?: Record<string, { at?: string; by?: string }>;
   attributes: {
     material?: string;
     color?: string;
@@ -147,4 +156,5 @@ export interface FactoryProductsMetrics {
   published: number;
   noCategory: number;
   publishedOrExists: number;
+  newCount?: number;
 }
