@@ -189,8 +189,8 @@ class MaintenanceServicePostgresTests(unittest.TestCase):
                 conn.execute(
                     text(
                         "INSERT INTO restart_operations "
-                        "(id, account, data_scope, source_product_id, candidate_episode_id, status, current_revision_number, updated_at) "
-                        "VALUES (:id, 'JV', 'PRODUCTION', :sp_id, :ep_id, :status, 1, CURRENT_TIMESTAMP - make_interval(days => :days))"
+                        "(id, account, data_scope, source_product_id, candidate_episode_id, period, status, current_revision_number, updated_at) "
+                        "VALUES (:id, 'JV', 'PRODUCTION', :sp_id, :ep_id, '3M', :status, 1, CURRENT_TIMESTAMP - make_interval(days => :days))"
                     ),
                     {"id": op_id, "sp_id": sp_id, "ep_id": ep_id, "status": op_status, "days": days_ago},
                 )

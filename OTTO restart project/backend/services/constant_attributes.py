@@ -17,6 +17,7 @@ _CANDIDATE_PATHS = [
     "/app/data/default_attributes.json",
     os.path.join(_DIR, "..", "data", "default_attributes.json"),
     os.path.join(_DIR, "..", "..", "backend", "data", "default_attributes.json"),
+    os.path.join(_DIR, "..", "..", "..", "backend", "data", "default_attributes.json"),
 ]
 
 DEFAULT_ATTRS_FILE = next((p for p in _CANDIDATE_PATHS if os.path.exists(p)), _CANDIDATE_PATHS[1])
