@@ -34,6 +34,7 @@ class User(Base):
     hashed_password = Column(String)
     is_admin = Column(Boolean, default=False)
     openai_api_key = Column(String, nullable=True)
+    ai_model_preset = Column(String, nullable=True, default="gpt-4o-mini")
 
 class Draft(Base):
     """Легаси-черновики (для обратной совместимости, если нужно)"""
@@ -58,6 +59,7 @@ class ProductMapping(Base):
     source_account = Column(String, nullable=True, index=True) # If source_account != account_name, indicates cross-account origin (e.g. JV factory cloned to XL)
     category_id = Column(String, index=True)
     status = Column(String, default="Not Mapped") # Not Mapped, Need Attributes, Ready, Error
+    needs_republish = Column(Boolean, default=False, nullable=False, server_default="false")
     ai_attributes = Column(JSON, default=list, nullable=True)
     missing_attributes = Column(JSON, default=list, nullable=True)
     last_error = Column(Text, nullable=True)
@@ -66,6 +68,8 @@ class ProductMapping(Base):
     has_ai_title = Column(Boolean, default=False, nullable=True)
     price = Column(String, nullable=True)
     has_manual_price = Column(Boolean, default=False, nullable=True)
+    otto_price_synced_value = Column(String, nullable=True)
+    otto_price_synced_at = Column(DateTime(timezone=True), nullable=True)
     price_af = Column(String, nullable=True)
     image_url = Column(String, nullable=True)
     last_synced_at = Column(DateTime, nullable=True)
@@ -174,6 +178,7 @@ class AccountSettings(Base):
     id = Column(Integer, primary_key=True, index=True)
     account_name = Column(String, unique=True, index=True) # "JV" or "XL"
     openai_api_key = Column(String, nullable=True)
+    ai_model_preset = Column(String, nullable=True, default="gpt-4o-mini")
     otto_client_id = Column(String, nullable=True)
     otto_client_secret = Column(String, nullable=True)
     otto_partner_id = Column(String, nullable=True)

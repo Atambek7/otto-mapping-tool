@@ -13,7 +13,8 @@ import {
   Sparkles,
   Wand2,
   Users,
-  Search
+  Search,
+  Euro
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AttributeCombobox } from "@/components/AttributeCombobox";
@@ -42,6 +43,7 @@ interface MassEditSchema {
   shared_attrs: SharedAttr[];
   other_attrs?: SharedAttr[];
   current_values: Record<string, Record<string, string>>;
+  current_prices?: Record<string, string>;
   categories: CategoryInfo[];
   unmapped_eans: string[];
   total_eans: number;
@@ -70,6 +72,8 @@ export function MassEditDrawer({ selectedEans, factoryId, account = "JV", onClos
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [attrs, setAttrs] = useState<Record<string, string>>({});
+  const [priceInput, setPriceInput] = useState("");
+  const [priceTouched, setPriceTouched] = useState(false);
   const [showOptional, setShowOptional] = useState(false);
   const [showOther, setShowOther] = useState(false);
   const [otherSearchQuery, setOtherSearchQuery] = useState("");
@@ -114,6 +118,16 @@ export function MassEditDrawer({ selectedEans, factoryId, account = "JV", onClos
         }
         setAttrs(prefill);
         attrsRef.current = prefill;
+        // Pre-fill price if identical across all selected products
+        const priceVals = new Set(
+          selectedEans.map((ean) => (data.current_prices?.[ean] ?? "").trim()).filter(Boolean)
+        );
+        if (priceVals.size === 1 && selectedEans.every((ean) => Boolean((data.current_prices?.[ean] ?? "").trim()))) {
+          setPriceInput(Array.from(priceVals)[0]);
+        } else {
+          setPriceInput("");
+        }
+        setPriceTouched(false);
       })
       .catch(() => toast.error("Failed to load mass edit schema"))
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -202,25 +216,53 @@ export function MassEditDrawer({ selectedEans, factoryId, account = "JV", onClos
     return mixed;
   }, [schema, selectedEans]);
 
+  const isPriceMixed = useMemo(() => {
+    if (!schema?.current_prices) return false;
+    const vals = new Set(selectedEans.map((ean) => (schema.current_prices?.[ean] ?? "").trim()));
+    return vals.size > 1;
+  }, [schema, selectedEans]);
+
   const handleSave = async () => {
     if (!schema) return;
     const toSave = Object.fromEntries(
       Object.entries(attrsRef.current).filter(([, v]) => v && v.trim())
     );
-    if (Object.keys(toSave).length === 0) {
-      toast.error("Fill at least one attribute before saving.");
+    const trimmedPrice = priceInput.trim();
+    const shouldSavePrice = priceTouched && trimmedPrice.length > 0;
+    const attrCount = Object.keys(toSave).length;
+    if (attrCount === 0 && !shouldSavePrice) {
+      toast.error("Укажите цену или заполните хотя бы один атрибут.");
       return;
     }
     setSaving(true);
     try {
-      const eansList = selectedEans.filter((e) => !schema.unmapped_eans.includes(e));
+      const targetEans = shouldSavePrice
+        ? selectedEans
+        : selectedEans.filter((e) => !schema.unmapped_eans.includes(e));
+      if (targetEans.length === 0) {
+        toast.error("Нет товаров с категорией для сохранения атрибутов.");
+        return;
+      }
       const res = await fetchWithAuth("/mapping/attributes/bulk", {
         method: "POST",
-        body: JSON.stringify({ product_eans: eansList, attributes: toSave, account: account || "JV", factory_id: factoryId }),
+        body: JSON.stringify({
+          product_eans: targetEans,
+          attributes: toSave,
+          ...(shouldSavePrice ? { price: trimmedPrice } : {}),
+          account: account || "JV",
+          factory_id: factoryId,
+        }),
       });
       if (res.ok) {
-        toast.success(`Saved ${Object.keys(toSave).length} attribute(s) for ${eansList.length} products`);
-        onSaved(eansList);
+        const resData = await res.json().catch(() => ({}));
+        if (shouldSavePrice && attrCount > 0) {
+          toast.success(`Цена ${resData.updated_price ?? trimmedPrice} € и ${attrCount} атр. применены к ${targetEans.length} товарам`);
+        } else if (shouldSavePrice) {
+          toast.success(`Цена ${resData.updated_price ?? trimmedPrice} € применена к ${targetEans.length} товарам`);
+        } else {
+          toast.success(`Saved ${attrCount} attribute(s) for ${targetEans.length} products`);
+        }
+        onSaved(targetEans);
         onClose();
       } else {
         const err = await res.json().catch(() => ({}));
@@ -268,22 +310,84 @@ export function MassEditDrawer({ selectedEans, factoryId, account = "JV", onClos
               <Loader2 className="w-8 h-8 animate-spin text-indigo-500" />
               <p className="text-sm text-slate-400">Loading attributes...</p>
             </div>
-          ) : !schema || !hasAnyAttrs ? (
+          ) : !schema ? (
             <div className="flex flex-col items-center justify-center py-20 gap-4 px-8 text-center">
               <div className="w-14 h-14 rounded-2xl bg-amber-50 dark:bg-amber-950/40 flex items-center justify-center border border-amber-200/80 dark:border-amber-800/60">
                 <AlertCircle className="w-7 h-7 text-amber-500" />
               </div>
-              <div>
-                <p className="font-semibold text-slate-800 dark:text-white text-sm">No attributes found</p>
-                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                  {schema?.unmapped_eans?.length === selectedEans.length
-                    ? "None of the selected products have a category mapping yet. Map them first."
-                    : "Selected products belong to categories with no attributes available for editing."}
-                </p>
-              </div>
+              <p className="font-semibold text-slate-800 dark:text-white text-sm">Failed to load mass edit schema</p>
             </div>
           ) : (
             <div className="p-5 space-y-5">
+              {/* Bulk Price Panel */}
+              <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-gradient-to-br from-emerald-50/60 via-white to-slate-50 dark:from-emerald-950/20 dark:via-[#0E131F] dark:to-slate-900/40 p-3.5 space-y-2.5 shadow-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="mass-edit-price-input"
+                    className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                  >
+                    <Euro className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>Единая цена (EUR)</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {priceTouched && priceInput.trim() && (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                    )}
+                    {isPriceMixed && !priceTouched && (
+                      <span className="text-[10px] font-normal text-amber-500 italic">разные цены</span>
+                    )}
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      {selectedEans.length} тов.
+                    </span>
+                  </div>
+                </div>
+                <div className="relative flex items-center">
+                  <input
+                    id="mass-edit-price-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={priceInput}
+                    onChange={(e) => {
+                      setPriceInput(e.target.value);
+                      setPriceTouched(true);
+                    }}
+                    placeholder={isPriceMixed ? "Разные цены — введите одну для всех (напр. 499.99)" : "Оставьте пустым, чтобы не менять (напр. 499.99)"}
+                    className="w-full h-9 text-sm font-medium pl-3 pr-14 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white placeholder:text-slate-400 placeholder:text-xs focus:outline-hidden focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500"
+                  />
+                  {priceInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPriceInput("");
+                        setPriceTouched(false);
+                      }}
+                      title="Очистить цену"
+                      className="absolute right-8 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <span className="absolute right-3 text-xs font-semibold text-slate-400 pointer-events-none">€</span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                  Задаст указанную цену всем выбранным товарам ({account}) и защитит её от перезаписи Aftercool.
+                </p>
+              </div>
+
+              {!hasAnyAttrs ? (
+                <div className="flex flex-col items-center justify-center py-8 gap-3 px-4 text-center rounded-xl border border-dashed border-slate-200 dark:border-slate-800">
+                  <AlertCircle className="w-6 h-6 text-amber-500" />
+                  <div>
+                    <p className="font-semibold text-slate-800 dark:text-white text-xs">Атрибуты недоступны</p>
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                      {schema.unmapped_eans?.length === selectedEans.length
+                        ? "У выбранных товаров ещё нет категории — вы всё равно можете задать им общую цену выше."
+                        : "У категорий выбранных товаров нет доступных атрибутов — вы можете задать им общую цену выше."}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+              <>
               {/* Categories summary */}
               <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 p-3 space-y-2">
                 <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">Categories in selection</p>
@@ -511,12 +615,14 @@ export function MassEditDrawer({ selectedEans, factoryId, account = "JV", onClos
                   )}
                 </div>
               )}
+              </>
+              )}
             </div>
           )}
         </div>
 
         {/* Footer */}
-        {!loading && hasAnyAttrs && (
+        {!loading && schema && (
           <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-[#0E131F] shrink-0">
             <div className="flex items-center gap-2.5">
               <Button
@@ -525,7 +631,11 @@ export function MassEditDrawer({ selectedEans, factoryId, account = "JV", onClos
                 className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold h-10 gap-2 shadow-xs"
               >
                 {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                {saving ? "Saving..." : `Apply to ${schema.mapped_eans} products`}
+                {saving
+                  ? "Saving..."
+                  : priceTouched && priceInput.trim()
+                    ? `Apply to ${selectedEans.length} products`
+                    : `Apply to ${schema.mapped_eans} products`}
               </Button>
               <Button
                 variant="outline"

@@ -35,6 +35,7 @@ class BatchExportExecutor(BasePublishExecutor):
                 ).first():
                     m.status = "Published"
                     m.published_at = now_utc
+                    m.needs_republish = False
             except Exception as e:
                 item.status = models.QueueItemStatus.FAILED
                 item.error_message = str(e)

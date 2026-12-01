@@ -18,7 +18,7 @@ import { MassEditDrawer } from "@/components/MassEditDrawer";
 import { toast } from "sonner";
 
 import {
-  Download, RefreshCw, Search, ArrowUpDown, ArrowUp, ArrowDown, Database, Wifi, X, Sparkles, Loader2, ChevronLeft, Upload, FileDown, FileArchive, Bot, Play, Pause, Clock, AlertCircle, Calendar, ChevronDown, ChevronRight, FileSpreadsheet, Check, Layers, ArrowRightLeft
+  Download, RefreshCw, Search, ArrowUpDown, ArrowUp, ArrowDown, Database, Wifi, X, Sparkles, Loader2, ChevronLeft, Upload, FileDown, FileArchive, Bot, Play, Pause, Clock, AlertCircle, Calendar, ChevronDown, ChevronRight, FileSpreadsheet, Check, Layers, ArrowRightLeft, Euro
 } from "lucide-react";
 import { useAccount } from "@/lib/useAccount";
 import { showOpenAiErrorToast } from "@/lib/openaiError";
@@ -30,6 +30,7 @@ import DripScheduleModal from "@/components/DripScheduleModal";
 import DripQueueModal from "@/components/DripQueueModal";
 import AiTitleModal from "@/components/AiTitleModal";
 import { PriceEndingModal } from "@/components/PriceEndingModal";
+import { UpdateOttoPricesModal } from "@/components/UpdateOttoPricesModal";
 import { useTranslation } from "react-i18next";
 
 import { parsePositivePrice, getAftercoolPrice } from "@/lib/prices";
@@ -320,13 +321,23 @@ const VirtualRowComponent = ({
           const stKey = getProductStatusKey(product, mapData);
           if (stKey === "published") {
             return (
-              <span
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-950/40 dark:text-indigo-400 dark:border-indigo-800/60"
-                title={mapData?.published_at ? `Опубликован: ${new Date(mapData.published_at).toLocaleString("ru-RU")}` : "Опубликован на Otto"}
-              >
-                <Check className="w-3 h-3" />
-                <span>{t("workspace.status_published")}</span>
-              </span>
+              <div className="inline-flex items-center gap-1 flex-wrap">
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-950/40 dark:text-indigo-400 dark:border-indigo-800/60"
+                  title={mapData?.published_at ? `Опубликован: ${new Date(mapData.published_at).toLocaleString("ru-RU")}` : "Опубликован на Otto"}
+                >
+                  <Check className="w-3 h-3" />
+                  <span>{t("workspace.status_published")}</span>
+                </span>
+                {mapData?.needs_republish && (
+                  <span
+                    className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-300/80 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-700/70"
+                    title="Карточка изменена и готова к переотправке через Drip Feed"
+                  >
+                    Изменён
+                  </span>
+                )}
+              </div>
             );
           }
           if (stKey === "existing") {
@@ -447,6 +458,7 @@ export default function FactoryWorkspace() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [popupPos, setPopupPos] = useState<{ x: number, y: number } | null>(null);
   const [isMassEditOpen, setIsMassEditOpen] = useState(false);
+  const [isOttoPricesModalOpen, setIsOttoPricesModalOpen] = useState(false);
 
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
@@ -724,7 +736,12 @@ export default function FactoryWorkspace() {
   const dragCounterRef = useRef(0);
 
   // Mappings state: EAN -> { category, status, category_name, published_at, attributes, product_name, price, has_ai_title, has_manual_price }
-  const [mappings, setMappings] = useState<Record<string, { category: string, status: string, category_name?: string, published_at?: string | null, attributes?: Record<string, string>, product_name?: string, price?: string, has_ai_title?: boolean, has_manual_price?: boolean, otto_product_exists?: boolean, otto_checked_at?: string | null }>>({});
+  const [mappings, setMappings] = useState<Record<string, { category: string, status: string, needs_republish?: boolean, category_name?: string, published_at?: string | null, attributes?: Record<string, string>, product_name?: string, price?: string, has_ai_title?: boolean, has_manual_price?: boolean, otto_price_synced_value?: string | null, price_pending_otto_push?: boolean, otto_product_exists?: boolean, otto_checked_at?: string | null }>>({});
+
+  const pendingPriceUpdatesCount = useMemo(
+    () => Object.values(mappings).filter((m) => Boolean(m.price_pending_otto_push)).length,
+    [mappings]
+  );
 
   // Drag-to-select state (all via refs to avoid stale closures)
   const isDragging = useRef(false);
@@ -755,18 +772,21 @@ export default function FactoryWorkspace() {
       if (mapRes.ok) {
         const mapData = await mapRes.json();
         lastStatusCheckTimeRef.current = new Date().toISOString();
-        const normalized: Record<string, { category: string, status: string, category_name?: string, published_at?: string | null, product_name?: string, price?: string, has_ai_title?: boolean, has_manual_price?: boolean, otto_product_exists?: boolean, otto_checked_at?: string | null }> = {};
+        const normalized: Record<string, { category: string, status: string, needs_republish?: boolean, category_name?: string, published_at?: string | null, product_name?: string, price?: string, has_ai_title?: boolean, has_manual_price?: boolean, otto_price_synced_value?: string | null, price_pending_otto_push?: boolean, otto_product_exists?: boolean, otto_checked_at?: string | null }> = {};
         for (const [ean, val] of Object.entries(mapData as any)) {
           const v = val as any;
           normalized[ean] = {
             category: v.category_id || v.category_name || "",
             status: v.status || "",
+            needs_republish: Boolean(v.needs_republish),
             category_name: v.category_name || "",
             published_at: v.published_at || null,
             product_name: (v.product_name && v.product_name.trim() !== "Без названия" && v.product_name.toLowerCase() !== "null") ? v.product_name : undefined,
             price: parsePositivePrice(v.price) || undefined,
             has_ai_title: Boolean(v.has_ai_title),
             has_manual_price: Boolean(v.has_manual_price),
+            otto_price_synced_value: v.otto_price_synced_value ?? null,
+            price_pending_otto_push: Boolean(v.price_pending_otto_push),
             otto_product_exists: Boolean(v.otto_product_exists),
             otto_checked_at: v.otto_checked_at || null
           };
@@ -782,7 +802,9 @@ export default function FactoryWorkspace() {
               if (
                 !oldVal ||
                 oldVal.status !== newVal.status ||
+                oldVal.needs_republish !== newVal.needs_republish ||
                 oldVal.category !== newVal.category ||
+                oldVal.price_pending_otto_push !== newVal.price_pending_otto_push ||
                 oldVal.category_name !== newVal.category_name ||
                 oldVal.published_at !== newVal.published_at ||
                 oldVal.product_name !== newVal.product_name ||
@@ -2332,6 +2354,7 @@ export default function FactoryWorkspace() {
   }, []);
 
   const handleInlineTitleSaved = useCallback((ean: string, newTitle: string) => {
+    let missingLocalCategory = false;
     startTransition(() => {
       setMappings(prev => {
         const oldMapping = prev[ean];
@@ -2344,6 +2367,10 @@ export default function FactoryWorkspace() {
         const finalCategory = oldMapping?.category || fallbackCat || "";
         const finalCategoryName = oldMapping?.category_name || fallbackCatName || "";
         const finalStatus = oldMapping?.status || (finalCategory ? "Need Attributes" : "Not Mapped");
+        if (!oldMapping?.category) {
+          missingLocalCategory = true;
+        }
+        const isPublished = (finalStatus || "").toLowerCase() === "published";
 
         return {
           ...prev,
@@ -2352,6 +2379,7 @@ export default function FactoryWorkspace() {
             category: finalCategory,
             category_name: finalCategoryName,
             status: finalStatus,
+            needs_republish: isPublished ? true : oldMapping?.needs_republish,
             product_name: newTitle,
             has_ai_title: true
           }
@@ -2369,7 +2397,10 @@ export default function FactoryWorkspace() {
         target._searchIndex = `${newTitle} ${ean}`.toLowerCase();
       }
     }
-  }, []);
+    if (missingLocalCategory) {
+      fetchMappings();
+    }
+  }, [fetchMappings]);
 
   const handleCloseDrawer = useCallback(() => {
     setActiveProduct(null);
@@ -2450,12 +2481,14 @@ export default function FactoryWorkspace() {
           const finalCategory = oldMapping?.category || fallbackCat || "";
           const finalCategoryName = oldMapping?.category_name || fallbackCatName || "";
           const finalStatus = oldMapping?.status || (finalCategory ? "Need Attributes" : "Not Mapped");
+          const isPublished = (finalStatus || "").toLowerCase() === "published";
 
           next[ean] = {
             ...(oldMapping || {}),
             category: finalCategory,
             category_name: finalCategoryName,
             status: finalStatus,
+            needs_republish: isPublished ? true : oldMapping?.needs_republish,
             product_name: newTitle,
             has_ai_title: true
           };
@@ -2463,7 +2496,9 @@ export default function FactoryWorkspace() {
         return next;
       });
     });
-  }, []);
+    // Re-sync mappings from DB so categories, statuses, and needs_republish never drift visually
+    fetchMappings();
+  }, [fetchMappings]);
 
   const handleInlinePriceSaved = useCallback((ean: string, newPrice: string) => {
     startTransition(() => {
@@ -2521,7 +2556,9 @@ export default function FactoryWorkspace() {
       }
       return prev;
     });
-  }, []);
+    // Re-sync mappings from DB so categories, statuses, and OTTO price push indicators stay accurate
+    fetchMappings();
+  }, [fetchMappings]);
 
   const lastMouseY = useRef<number | null>(null);
 
@@ -2875,6 +2912,27 @@ export default function FactoryWorkspace() {
                 })}
               </p>
             </div>
+            <Button
+              type="button"
+              size="sm"
+              variant={pendingPriceUpdatesCount > 0 ? "default" : "outline"}
+              onClick={() => setIsOttoPricesModalOpen(true)}
+              className={cn(
+                "h-8 rounded-lg text-xs font-semibold gap-1.5 ml-2 shrink-0",
+                pendingPriceUpdatesCount > 0
+                  ? "bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs"
+                  : "border-slate-200 dark:border-slate-800 bg-white dark:bg-card text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70"
+              )}
+              title="Отправить вручную изменённые цены напрямую в OTTO (POST /v5/products/prices)"
+            >
+              <Euro className="w-3.5 h-3.5" />
+              <span>Обновить цены в OTTO</span>
+              {pendingPriceUpdatesCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[11px] font-bold tabular-nums">
+                  {pendingPriceUpdatesCount}
+                </span>
+              )}
+            </Button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -3827,6 +3885,18 @@ export default function FactoryWorkspace() {
           }}
         />
       )}
+
+      {/* ── UPDATE OTTO PRICES MODAL ── */}
+      <UpdateOttoPricesModal
+        isOpen={isOttoPricesModalOpen}
+        factoryId={factoryId}
+        factoryName={factoryName}
+        account={account}
+        onClose={() => setIsOttoPricesModalOpen(false)}
+        onUpdated={() => {
+          fetchMappings();
+        }}
+      />
 
       {/* ── AI TITLE MODAL ── */}
       {isAiTitleModalOpen && (

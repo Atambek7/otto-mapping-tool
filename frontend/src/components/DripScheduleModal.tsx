@@ -385,6 +385,11 @@ export default function DripScheduleModal({
                     <span className="text-base font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 block">
                       {previewData.ready_products ?? previewData.total_products}
                     </span>
+                    {previewData.republish_products > 0 && (
+                      <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/60 text-[10px] font-semibold">
+                        Изменённых: {previewData.republish_products}
+                      </span>
+                    )}
                   </div>
                   <div>
                     <span className="text-[11px] text-slate-400 block font-medium">{t("drip_modal.daily_average")}</span>

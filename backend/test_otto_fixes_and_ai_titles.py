@@ -102,5 +102,78 @@ class TestOttoFixesAndAiTitles(unittest.TestCase):
         self.assertLessEqual(len(product_line), 70)
         self.assertFalse(product_line.endswith("Woh"))
 
+    def test_long_text_attributes_are_not_truncated_to_70(self):
+        long_marken = (
+            "Jvmoebel® ist seit Jahrzehnten bekannt für hochwertige, stilvolle Möbel. "
+            "Mit einem Fokus auf Design und Qualität bietet die Marke Lösungen für jedes Zuhause."
+        )
+        long_data_act = (
+            "Ihre personenbezogenen Daten werden nur zur Bearbeitung Ihrer Bestellungen, "
+            "für Marketing (mit Zustimmung) und zur Kundenbetreuung verwendet."
+        )
+        mapping = {
+            "product_name": "Elegantes dreisitziges Ledersofa mit stilvollen Holzelementen",
+            "category_id": "25919",
+            "category": "3-Sitzer",
+            "account_name": "JV",
+            "price": "2649.99",
+            "attributes": {
+                "brandId": "UO4EGHSX",
+                "Markeninformationen": long_marken,
+                "Informationen zur Datennutzung (nach EU Data Act)": long_data_act,
+                "Länge": "210",
+                "Breite": "88",
+                "Höhe": "90",
+            },
+        }
+        aftercool_info = {
+            "name": "Elegantes dreisitziges Ledersofa mit stilvollen Holzelementen",
+            "description": "3-Sitzer Sofa: 210 x 88 x 90 cm",
+            "price": "2649.99",
+            "images": ["https://example.com/img1.jpg"],
+        }
+        payload = format_otto_product(
+            mapping=mapping,
+            category_name="3-Sitzer",
+            ean="4071489801897",
+            aftercool_info=aftercool_info,
+        )
+        attrs = {a["name"]: a["values"] for a in payload["productDescription"]["attributes"]}
+        self.assertEqual(attrs["Markeninformationen"], [long_marken])
+        self.assertEqual(attrs["Informationen zur Datennutzung (nach EU Data Act)"], [long_data_act])
+        # Aftercool Länge=210, Breite=88 must remap to Breite=210, Tiefe=88 for 3-Sitzer
+        self.assertEqual(attrs["Breite"], ["210"])
+        self.assertEqual(attrs["Tiefe"], ["88"])
+        self.assertEqual(attrs["Höhe"], ["90"])
+        self.assertNotIn("Länge", attrs)
+
+    def test_regular_sofa_does_not_get_liegeflaeche_from_outer_dimensions(self):
+        from services.automapper import enforce_furniture_color_rules
+
+        schema = [
+            {"name": "Breite Liegefläche", "options": None},
+            {"name": "Länge Liegefläche", "options": None},
+            {"name": "Liegefläche", "options": None},
+        ]
+        # Regular 3-Sitzer without sleeping function must NOT populate Liegefläche
+        res_regular = enforce_furniture_color_rules(
+            {"Breite Liegefläche": "88", "Länge Liegefläche": "210"},
+            schema,
+            cat_name="3-Sitzer",
+            product_info="Title: Elegantes dreisitziges Ledersofa\nDescription: 3-Sitzer Sofa: 210 x 88 x 90 cm",
+        )
+        self.assertNotIn("Breite Liegefläche", res_regular)
+        self.assertNotIn("Länge Liegefläche", res_regular)
+
+        # Sofa WITH Schlaffunktion + explicit Liegefläche MUST still populate it
+        res_sleeper = enforce_furniture_color_rules(
+            {},
+            schema,
+            cat_name="Schlafsofa",
+            product_info="Title: Schlafsofa mit Schlaffunktion\nDescription: Maße: 210 x 90 x 85 cm, Liegefläche: 140 x 200 cm",
+        )
+        self.assertEqual(res_sleeper.get("Breite Liegefläche"), "140")
+        self.assertEqual(res_sleeper.get("Länge Liegefläche"), "200")
+
 if __name__ == "__main__":
     unittest.main()

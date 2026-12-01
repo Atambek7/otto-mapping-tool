@@ -16,6 +16,22 @@ load_dotenv()
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "gpt-4o-mini")
 
+
+def _get_active_model_preset(model_preset=None):
+    if model_preset is not None:
+        return model_preset
+    try:
+        from database import SessionLocal
+        from services.ai_model_config import resolve_ai_model_preset
+        db = SessionLocal()
+        try:
+            return resolve_ai_model_preset(db=db)
+        finally:
+            db.close()
+    except Exception:
+        from services.ai_model_config import get_ai_model_preset
+        return get_ai_model_preset(MODEL_NAME)
+
 from services.categories_repo import CATEGORIES, GROUPS
 
 _client_cache = {}
@@ -287,12 +303,14 @@ async def generate_search_keywords(title: str, custom_api_key: str = None) -> li
         print(f"Error getting OpenAI client: {e}")
         return []
     try:
-        response = await local_client.chat.completions.create(
-            model=MODEL_NAME,
+        from services.ai_model_config import build_chat_completion_kwargs
+        kwargs = build_chat_completion_kwargs(
+            _get_active_model_preset(),
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_schema", "json_schema": schema},
-            temperature=0.0
+            temperature=0.0,
         )
+        response = await local_client.chat.completions.create(**kwargs)
         res = json.loads(response.choices[0].message.content)
         return res.get("keywords", [])
     except openai.OpenAIError as e:
@@ -456,12 +474,14 @@ Based on the product information and rules above, choose the single most appropr
         return None
     local_client = get_openai_client(custom_api_key)
     try:
-        response = await local_client.chat.completions.create(
-            model=MODEL_NAME,
+        from services.ai_model_config import build_chat_completion_kwargs
+        kwargs = build_chat_completion_kwargs(
+            _get_active_model_preset(),
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_schema", "json_schema": category_schema},
-            temperature=0.0
+            temperature=0.0,
         )
+        response = await local_client.chat.completions.create(**kwargs)
         cat_result = json.loads(response.choices[0].message.content)
         predicted_id = str(cat_result.get("category_id", "")).strip()
         
@@ -899,21 +919,47 @@ def enforce_furniture_color_rules(extracted_attrs: dict, cat_schema: list, produ
                 extracted_attrs["Wohnraum"] = deduced_room
 
     # K. Liegefläche dimensions parsing (e.g. 180 x 200 cm)
-    if any(k in schema_map for k in ["Breite Liegefläche", "Länge Liegefläche", "Liegefläche"]):
-        m_dim = re.search(r'(?:liegefl[äa]che|ma[ßs]e|abmessungen)?[^\d]*?(\d{2,3})\s*(?:x|\*|/)\s*(\d{2,3})', combined_text, re.IGNORECASE)
-        if m_dim:
-            d1, d2 = int(m_dim.group(1)), int(m_dim.group(2))
-            w = min(d1, d2) if (d1 >= 60 and d2 >= 60) else d1
-            l = max(d1, d2) if (d1 >= 60 and d2 >= 60) else d2
-            if "Breite Liegefläche" in schema_map and (not extracted_attrs.get("Breite Liegefläche") or str(extracted_attrs.get("Breite Liegefläche")).strip().lower() == "null"):
-                extracted_attrs["Breite Liegefläche"] = str(w)
-            if "Länge Liegefläche" in schema_map and (not extracted_attrs.get("Länge Liegefläche") or str(extracted_attrs.get("Länge Liegefläche")).strip().lower() == "null"):
-                extracted_attrs["Länge Liegefläche"] = str(l)
-            if "Liegefläche" in schema_map and (not extracted_attrs.get("Liegefläche") or str(extracted_attrs.get("Liegefläche")).strip().lower() == "null"):
-                lf_opts = schema_map["Liegefläche"].get("options")
-                cand = f"{w}x{l}"
-                matched_lf = match_closest_option(cand, lf_opts) or match_closest_option(f"{w} x {l}", lf_opts) if lf_opts else None
-                extracted_attrs["Liegefläche"] = matched_lf or cand
+    # Only populate Liegefläche for beds/mattresses or sofas that explicitly have a sleeping function.
+    liege_attr_keys = ("Breite Liegefläche", "Länge Liegefläche", "Liegefläche")
+    if any(k in schema_map for k in liege_attr_keys):
+        cat_and_text_lower = f"{cat_name or ''} {combined_text}".lower()
+        bed_cat_keywords = ("bett", "matratz", "lattenrost", "boxspring", "tagesbett", "daybed", "futon", "schlafzimmer")
+        sleeping_func_keywords = (
+            "schlafsofa", "schlafcouch", "schlaffunktion", "bettfunktion",
+            "liegefläche", "liegeflaeche", "gästebett", "gaestebett",
+            "ausziehsofa", "klappsofa", "recamiere",
+        )
+        is_bed_like = any(kw in cat_and_text_lower for kw in bed_cat_keywords)
+        has_sleeping_function = is_bed_like or any(kw in cat_and_text_lower for kw in sleeping_func_keywords)
+
+        if not has_sleeping_function:
+            for lk in liege_attr_keys:
+                extracted_attrs.pop(lk, None)
+        else:
+            m_dim = re.search(
+                r'liegefl[äa]che[^\d\n\r]{0,30}(\d{2,3})\s*(?:x|×|\*|/)\s*(\d{2,3})',
+                combined_text,
+                re.IGNORECASE,
+            )
+            if not m_dim and is_bed_like:
+                m_dim = re.search(
+                    r'(?:ma[ßs]e|abmessungen)?[^\d]*?(\d{2,3})\s*(?:x|×|\*|/)\s*(\d{2,3})',
+                    combined_text,
+                    re.IGNORECASE,
+                )
+            if m_dim:
+                d1, d2 = int(m_dim.group(1)), int(m_dim.group(2))
+                w = min(d1, d2) if (d1 >= 60 and d2 >= 60) else d1
+                l = max(d1, d2) if (d1 >= 60 and d2 >= 60) else d2
+                if "Breite Liegefläche" in schema_map and (not extracted_attrs.get("Breite Liegefläche") or str(extracted_attrs.get("Breite Liegefläche")).strip().lower() == "null"):
+                    extracted_attrs["Breite Liegefläche"] = str(w)
+                if "Länge Liegefläche" in schema_map and (not extracted_attrs.get("Länge Liegefläche") or str(extracted_attrs.get("Länge Liegefläche")).strip().lower() == "null"):
+                    extracted_attrs["Länge Liegefläche"] = str(l)
+                if "Liegefläche" in schema_map and (not extracted_attrs.get("Liegefläche") or str(extracted_attrs.get("Liegefläche")).strip().lower() == "null"):
+                    lf_opts = schema_map["Liegefläche"].get("options")
+                    cand = f"{w}x{l}"
+                    matched_lf = match_closest_option(cand, lf_opts) or match_closest_option(f"{w} x {l}", lf_opts) if lf_opts else None
+                    extracted_attrs["Liegefläche"] = matched_lf or cand
 
     # L. Anzahl Teile & Set parsing
     if "Anzahl Teile" in schema_map:
@@ -1227,7 +1273,9 @@ CRITICAL RULES FOR ATTRIBUTE EXTRACTION & LOGICAL DEDUCTION:
     - If allowed options exist in schema, choose the exact matching German option.
 
 16. BED DIMENSIONS & LIEGEFLÄCHE (Breite Liegefläche, Länge Liegefläche, Liegefläche):
-    - When a bed, sofa bed, or bedroom set has lying dimensions (e.g. "180 x 200 cm", "140x200"):
+    - ONLY fill "Breite Liegefläche", "Länge Liegefläche", or "Liegefläche" for beds, mattresses, bedroom sets, or sofas that EXPLICITLY have a sleeping function (Schlaffunktion, Bettfunktion, Schlafsofa, Liegefläche).
+    - For regular sofas, 3-Sitzer, 2-Sitzer, or armchairs WITHOUT a sleeping function, ALWAYS output null for Liegefläche attributes — NEVER copy outer sofa dimensions (e.g. 210 x 88 cm) into Liegefläche!
+    - When a bed or sofa bed genuinely has lying dimensions (e.g. "180 x 200 cm", "140x200"):
       * "Breite Liegefläche": pure width number (e.g. "180").
       * "Länge Liegefläche": pure length number (e.g. "200").
       * NEVER append unit strings like "cm"! Output pure numbers.
@@ -1288,13 +1336,16 @@ Extract the required attributes for this product based on the title, description
         print("Error: No API key provided")
         return None
     local_client = get_openai_client(custom_api_key)
+    from services.ai_model_config import build_chat_completion_kwargs
+    active_preset = _get_active_model_preset()
     try:
-        response = await local_client.chat.completions.create(
-            model=MODEL_NAME,
+        kwargs = build_chat_completion_kwargs(
+            active_preset,
             messages=messages,
             response_format={"type": "json_schema", "json_schema": attr_json_schema},
-            temperature=0.0
+            temperature=0.0,
         )
+        response = await local_client.chat.completions.create(**kwargs)
         raw_res = json.loads(response.choices[0].message.content)
         # Apply deterministic furniture color and parts cascading rules
         return enforce_furniture_color_rules(raw_res, cat_schema, product_info=product_info, cat_name=cat_name)
@@ -1313,12 +1364,13 @@ Extract the required attributes for this product based on the title, description
 """
             fallback_messages = [{"role": "user", "content": fallback_prompt}]
             try:
-                fallback_resp = await local_client.chat.completions.create(
-                    model=MODEL_NAME,
+                fb_kwargs = build_chat_completion_kwargs(
+                    active_preset,
                     messages=fallback_messages,
                     response_format={"type": "json_schema", "json_schema": attr_json_schema},
-                    temperature=0.0
+                    temperature=0.0,
                 )
+                fallback_resp = await local_client.chat.completions.create(**fb_kwargs)
                 raw_res = json.loads(fallback_resp.choices[0].message.content)
                 return enforce_furniture_color_rules(raw_res, cat_schema, product_info=product_info, cat_name=cat_name)
             except Exception as fb_err:

@@ -595,6 +595,7 @@ def poll_otto_processing_items(self):
                                     if mapping:
                                         mapping.status = "Published"
                                         mapping.published_at = now_utc
+                                        mapping.needs_republish = False
                         else:
                             # Succeeded with 0 failures
                             for it in task_items:
@@ -626,6 +627,7 @@ def poll_otto_processing_items(self):
                                 if mapping:
                                     mapping.status = "Published"
                                     mapping.published_at = now_utc
+                                    mapping.needs_republish = False
                     else:
                         # Task still in progress in Otto
                         for it in task_items:

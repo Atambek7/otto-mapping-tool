@@ -30,6 +30,7 @@ from services.ai_title_generator import (
     generate_single_ai_title,
     is_valid_source_title,
     validate_title_type_consistency,
+    load_title_context_map,
 )
 from services.queue_reconciliation import load_observations
 
@@ -190,7 +191,9 @@ def migrate_product_attributes_for_new_category(
     from services.validator import validate_product, get_missing_required_attributes
     errors = validate_product(clean_ean, clean_new_cat, attr_map, product_name=db_mapping.product_name or "")
     db_mapping.missing_attributes = get_missing_required_attributes(clean_new_cat, attr_map)
-    if not errors:
+    if (db_mapping.status or "").lower() == "published":
+        db_mapping.needs_republish = True
+    elif not errors:
         db_mapping.status = "Ready"
         db_mapping.last_error = None
     else:
@@ -236,8 +239,9 @@ class AttributeMappingBulk(BaseModel):
     product_eans: List[str]
     account: Optional[str] = None
     factory_id: Optional[str] = None
-    attributes: Dict[str, str]
+    attributes: Dict[str, str] = {}
     ai_attributes: Optional[List[str]] = None
+    price: Optional[str] = None
 
 class ApplyDefaultsRequest(BaseModel):
     product_eans: List[str]
@@ -1225,26 +1229,49 @@ async def get_product_mapping(product_ean: str, account: str = None, db: Session
     }
 
 @router.get("/factory/{factory_id}")
-def get_factory_mappings(factory_id: str, account: str = None, db: Session = Depends(get_db)):
+async def get_factory_mappings(factory_id: str, account: str = None, db: Session = Depends(get_db)):
     actual_account = account.upper() if account else None
     from services.factory_exclusions import PROTECTED_FACTORY_PAIRS, excluded_eans
     if actual_account is None and any(factory_id in (excluded, source) for _acc, excluded, source in PROTECTED_FACTORY_PAIRS):
         raise HTTPException(status_code=400, detail={"code": "ACCOUNT_CONTEXT_REQUIRED", "message": "Укажите аккаунт для защищённой фабрики."})
-    query = db.query(
+    mapping_cols = (
         models.ProductMapping.product_ean,
         models.ProductMapping.category_id,
         models.ProductMapping.status,
+        models.ProductMapping.needs_republish,
         models.ProductMapping.published_at,
         models.ProductMapping.product_name,
         models.ProductMapping.price,
         models.ProductMapping.price_af,
+        models.ProductMapping.has_manual_price,
+        models.ProductMapping.otto_price_synced_value,
         models.ProductMapping.missing_attributes,
         models.ProductMapping.last_error,
         models.ProductMapping.has_ai_title,
-    ).filter(models.ProductMapping.factory_id == factory_id)
+    )
+    query = db.query(*mapping_cols).filter(models.ProductMapping.factory_id == factory_id)
     if actual_account:
         query = query.filter(models.ProductMapping.account_name == actual_account)
-    mappings = query.all()
+    mappings = list(query.all())
+
+    # Include mappings whose EAN belongs to this factory in Aftercool even if their DB row
+    # still references an older factory_id (keeps the factory table 100% aligned with Drip Feed).
+    if actual_account and factory_id and factory_id.strip().upper() not in ("ALL", "ALL_FACTORIES"):
+        try:
+            from routers.publish_pipeline import get_authoritative_factory_eans
+            auth_res = await get_authoritative_factory_eans(factory_id=factory_id, account=actual_account)
+            if auth_res.status == "ok" and auth_res.eans:
+                seen_eans = {m.product_ean for m in mappings if m.product_ean}
+                missing_eans = [e for e in auth_res.eans if e not in seen_eans]
+                if missing_eans:
+                    extra_mappings = db.query(*mapping_cols).filter(
+                        models.ProductMapping.account_name == actual_account,
+                        models.ProductMapping.product_ean.in_(missing_eans),
+                    ).all()
+                    mappings.extend(extra_mappings)
+        except Exception as exc:
+            logger.warning("Could not merge authoritative Aftercool EAN mappings for %s:%s: %s", actual_account, factory_id, exc)
+
     excluded = excluded_eans(db, actual_account or "", factory_id)
     if excluded:
         mappings = [m for m in mappings if m.product_ean not in excluded]
@@ -1310,14 +1337,22 @@ def get_factory_mappings(factory_id: str, account: str = None, db: Session = Dep
         if (not m.category_id or str(m.category_id).strip() in ("", "0", "None")) and display_status.lower() in ("need attributes", "need_attributes", "partial", "ready"):
             display_status = "Not Mapped"
 
+        from services.otto_price_push_service import is_price_pending_otto_push
+
         result[m.product_ean] = {
             "category_id": m.category_id,
             "category_name": cat_name,
             "status": display_status,
+            "needs_republish": bool(m.needs_republish),
             "published_at": m.published_at.isoformat() if m.published_at else None,
             "product_name": clean_p_name,
             "price": clean_p or clean_p_af,
             "price_af": clean_p_af,
+            "has_manual_price": bool(m.has_manual_price),
+            "otto_price_synced_value": m.otto_price_synced_value,
+            "price_pending_otto_push": is_price_pending_otto_push(
+                m.has_manual_price, m.price, m.otto_price_synced_value
+            ),
             "missing_attributes": m.missing_attributes or [],
             "last_error": m.last_error,
             "has_ai_title": has_ai,
@@ -1469,6 +1504,8 @@ async def update_product_details(req: ProductDetailsUpdate, db: Session = Depend
         clean_name = req.product_name.strip()
         if not clean_name:
             raise HTTPException(status_code=400, detail="Название товара не может быть пустым")
+        if db_mapping.product_name != clean_name and (db_mapping.status or "").lower() == "published":
+            db_mapping.needs_republish = True
         db_mapping.product_name = clean_name
         updated_fields.append("product_name")
 
@@ -1538,7 +1575,6 @@ async def apply_price_ending(
 
     query = db.query(models.ProductMapping).filter(
         models.ProductMapping.account_name == acc,
-        models.ProductMapping.factory_id == clean_fid,
     )
     if req.product_eans is not None:
         if not clean_eans:
@@ -1559,8 +1595,9 @@ async def apply_price_ending(
     mappings = query.all()
     mappings_by_ean = {m.product_ean: m for m in mappings}
 
-    # Fallback items map
+    # Fallback items map: look up any existing (account, ean) rows before creating new ones
     fallback_prices: Dict[str, Any] = {}
+    missing_item_eans: List[str] = []
     if req.items:
         for it in req.items:
             e = str(it.get("ean") or it.get("product_ean") or "").strip()
@@ -1570,26 +1607,40 @@ async def apply_price_ending(
                     continue
                 fallback_prices[e] = p
                 if e not in mappings_by_ean:
-                    inherited_cat_id = None
-                    inherited_status = "Not Mapped"
-                    if acc == "XL":
-                        jv_m = db.query(models.ProductMapping).filter(
-                            models.ProductMapping.product_ean == e,
-                            models.ProductMapping.account_name == "JV"
-                        ).first()
-                        if jv_m and jv_m.category_id:
-                            inherited_cat_id = jv_m.category_id
-                            inherited_status = jv_m.status or "Need Attributes"
+                    missing_item_eans.append(e)
 
-                    new_m = models.ProductMapping(
-                        product_ean=e,
-                        account_name=acc,
-                        factory_id=clean_fid,
-                        category_id=inherited_cat_id,
-                        status=inherited_status if inherited_cat_id else "Not Mapped"
-                    )
-                    db.add(new_m)
-                    mappings_by_ean[e] = new_m
+    if missing_item_eans:
+        existing_extra = db.query(models.ProductMapping).filter(
+            models.ProductMapping.account_name == acc,
+            models.ProductMapping.product_ean.in_(missing_item_eans),
+        ).all()
+        for em in existing_extra:
+            if clean_fid and not em.factory_id:
+                em.factory_id = clean_fid
+            mappings_by_ean[em.product_ean] = em
+
+    for e in missing_item_eans:
+        if e not in mappings_by_ean:
+            inherited_cat_id = None
+            inherited_status = "Not Mapped"
+            if acc == "XL":
+                jv_m = db.query(models.ProductMapping).filter(
+                    models.ProductMapping.product_ean == e,
+                    models.ProductMapping.account_name == "JV"
+                ).first()
+                if jv_m and jv_m.category_id:
+                    inherited_cat_id = jv_m.category_id
+                    inherited_status = jv_m.status or "Need Attributes"
+
+            new_m = models.ProductMapping(
+                product_ean=e,
+                account_name=acc,
+                factory_id=clean_fid,
+                category_id=inherited_cat_id,
+                status=inherited_status if inherited_cat_id else "Not Mapped"
+            )
+            db.add(new_m)
+            mappings_by_ean[e] = new_m
 
     updated_count = 0
     updated_prices: Dict[str, str] = {}
@@ -1717,7 +1768,9 @@ async def save_attributes(mapping: AttributeMappingBase, db: Session = Depends(g
     errors = validate_product(clean_ean, db_mapping.category_id, clean_attributes)
     db_mapping.missing_attributes = get_missing_required_attributes(db_mapping.category_id, clean_attributes)
     
-    if errors:
+    if (db_mapping.status or "").lower() == "published":
+        db_mapping.needs_republish = True
+    elif errors:
         db_mapping.status = "Error"
     else:
         db_mapping.status = "Ready"
@@ -1753,94 +1806,141 @@ async def save_attributes_bulk(mapping: AttributeMappingBulk, db: Session = Depe
     if not clean_eans:
         return {"status": "success"}
 
+    formatted_price: Optional[str] = None
+    if mapping.price is not None and str(mapping.price).strip():
+        from services.aftercool_service import parse_price
+        parsed_price = parse_price(mapping.price)
+        if parsed_price is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Некорректный формат цены. Укажите число больше 0 (например, 1299 или 1299.99)",
+            )
+        formatted_price = (
+            str(int(parsed_price))
+            if parsed_price == parsed_price.to_integral_value()
+            else f"{parsed_price:.2f}"
+        )
+
     keys = [k for k, v in clean_attributes.items() if v and v.strip()]
-    if not keys:
+    if not keys and formatted_price is None:
         return {"status": "success"}
 
-    # 2. Bulk delete old matching attributes strictly for this account
-    db.query(models.ProductAttribute).filter(
-        models.ProductAttribute.product_ean.in_(clean_eans),
-        models.ProductAttribute.account_name == acc,
-        models.ProductAttribute.attribute_name.in_(keys)
-    ).delete(synchronize_session=False)
-
-    # 3. Bulk add new attributes with account_name, respecting each product's category schema
     mappings_for_bulk = db.query(models.ProductMapping).filter(
         models.ProductMapping.product_ean.in_(clean_eans),
         models.ProductMapping.account_name == acc
     ).all()
-    cat_by_ean = {m.product_ean: m.category_id for m in mappings_for_bulk}
+    mapping_by_ean = {m.product_ean: m for m in mappings_for_bulk}
 
-    from services.categories_repo import get_allowed_attribute_names
-    allowed_by_cat = {}
+    price_updated_count = 0
+    if formatted_price is not None:
+        now_utc = datetime.datetime.utcnow()
+        for ean in clean_eans:
+            m = mapping_by_ean.get(ean)
+            if m is None:
+                m = models.ProductMapping(
+                    product_ean=ean,
+                    account_name=acc,
+                    factory_id=mapping.factory_id,
+                    price=formatted_price,
+                    has_manual_price=True,
+                    status="Need Attributes",
+                    last_synced_at=now_utc,
+                )
+                db.add(m)
+                mapping_by_ean[ean] = m
+                mappings_for_bulk.append(m)
+            else:
+                if mapping.factory_id and not m.factory_id:
+                    m.factory_id = mapping.factory_id
+                m.price = formatted_price
+                m.has_manual_price = True
+                m.last_synced_at = now_utc
+            price_updated_count += 1
 
-    new_attrs = []
-    for ean in clean_eans:
-        prod_cat = cat_by_ean.get(ean)
-        prod_allowed = None
-        if prod_cat:
+    if keys:
+        # 2. Bulk delete old matching attributes strictly for this account
+        db.query(models.ProductAttribute).filter(
+            models.ProductAttribute.product_ean.in_(clean_eans),
+            models.ProductAttribute.account_name == acc,
+            models.ProductAttribute.attribute_name.in_(keys)
+        ).delete(synchronize_session=False)
+
+        # 3. Bulk add new attributes with account_name, respecting each product's category schema
+        cat_by_ean = {m.product_ean: m.category_id for m in mappings_for_bulk}
+
+        from services.categories_repo import get_allowed_attribute_names
+        allowed_by_cat = {}
+
+        new_attrs = []
+        for ean in clean_eans:
+            prod_cat = cat_by_ean.get(ean)
+            if not prod_cat:
+                continue
             if prod_cat not in allowed_by_cat:
                 cat_allowed = get_allowed_attribute_names(prod_cat)
                 allowed_by_cat[prod_cat] = {str(a).strip().lower(): str(a).strip() for a in cat_allowed} if cat_allowed else None
             prod_allowed = allowed_by_cat[prod_cat]
 
-        for k in keys:
-            k_clean = k
-            if prod_allowed:
-                canonical_k = prod_allowed.get(k.lower().strip())
-                if not canonical_k:
-                    # Not allowed in this product's category schema -> skip
-                    continue
-                k_clean = canonical_k
-            new_attrs.append(
-                models.ProductAttribute(
-                    product_ean=ean,
-                    account_name=acc,
-                    attribute_name=k_clean,
-                    attribute_value=clean_attributes[k].strip()
+            for k in keys:
+                k_clean = k
+                if prod_allowed:
+                    canonical_k = prod_allowed.get(k.lower().strip())
+                    if not canonical_k:
+                        # Not allowed in this product's category schema -> skip
+                        continue
+                    k_clean = canonical_k
+                new_attrs.append(
+                    models.ProductAttribute(
+                        product_ean=ean,
+                        account_name=acc,
+                        attribute_name=k_clean,
+                        attribute_value=clean_attributes[k].strip()
+                    )
                 )
-            )
-    if new_attrs:
-        db.add_all(new_attrs)
-    db.flush()
+        if new_attrs:
+            db.add_all(new_attrs)
+        db.flush()
 
-    # 4. Bulk re-validate all affected mappings for this account
-    mappings_to_validate = db.query(models.ProductMapping).filter(
-        models.ProductMapping.product_ean.in_(mapping.product_eans),
-        models.ProductMapping.account_name == acc
-    ).all()
-    all_db_attrs = db.query(models.ProductAttribute).filter(
-        models.ProductAttribute.product_ean.in_(mapping.product_eans),
-        models.ProductAttribute.account_name == acc
-    ).all()
+        # 4. Bulk re-validate all affected mappings for this account
+        mappings_to_validate = [m for m in mappings_for_bulk if m.category_id]
+        all_db_attrs = db.query(models.ProductAttribute).filter(
+            models.ProductAttribute.product_ean.in_(clean_eans),
+            models.ProductAttribute.account_name == acc
+        ).all()
 
-    attrs_by_ean = {}
-    for a in all_db_attrs:
-        if a.product_ean not in attrs_by_ean:
-            attrs_by_ean[a.product_ean] = {}
-        attrs_by_ean[a.product_ean][a.attribute_name] = a.attribute_value
+        attrs_by_ean = {}
+        for a in all_db_attrs:
+            if a.product_ean not in attrs_by_ean:
+                attrs_by_ean[a.product_ean] = {}
+            attrs_by_ean[a.product_ean][a.attribute_name] = a.attribute_value
 
-    keys_to_remove = set(clean_attributes.keys()) - set(mapping.ai_attributes or [])
-    for m in mappings_to_validate:
-        existing_ai = set(m.ai_attributes or [])
-        if mapping.ai_attributes:
-            existing_ai.update(mapping.ai_attributes)
-        if keys_to_remove:
-            existing_ai.difference_update(keys_to_remove)
-        m.ai_attributes = list(existing_ai)
+        keys_to_remove = set(clean_attributes.keys()) - set(mapping.ai_attributes or [])
+        for m in mappings_to_validate:
+            existing_ai = set(m.ai_attributes or [])
+            if mapping.ai_attributes:
+                existing_ai.update(mapping.ai_attributes)
+            if keys_to_remove:
+                existing_ai.difference_update(keys_to_remove)
+            m.ai_attributes = list(existing_ai)
 
-        attr_dict = attrs_by_ean.get(m.product_ean, {})
-        errors = validate_product(m.product_ean, m.category_id, attr_dict)
-        from services.validator import get_missing_required_attributes
-        m.missing_attributes = get_missing_required_attributes(m.category_id, attr_dict)
-        if errors:
-            m.status = "Error"
-        else:
-            m.status = "Ready"
-            m.last_error = None
+            attr_dict = attrs_by_ean.get(m.product_ean, {})
+            errors = validate_product(m.product_ean, m.category_id, attr_dict)
+            from services.validator import get_missing_required_attributes
+            m.missing_attributes = get_missing_required_attributes(m.category_id, attr_dict)
+            if (m.status or "").lower() == "published":
+                m.needs_republish = True
+            elif errors:
+                m.status = "Error"
+            else:
+                m.status = "Ready"
+                m.last_error = None
 
     db.commit()
-    return {"status": "success"}
+    return {
+        "status": "success",
+        "updated_price": formatted_price,
+        "price_updated_count": price_updated_count,
+    }
 
 @router.get("/attribute-presets")
 async def get_attribute_presets(account: str = "JV"):
@@ -1941,6 +2041,7 @@ async def apply_defaults_bulk(req: ApplyDefaultsRequest, db: Session = Depends(g
             continue
         # Status protection: never downgrade a Published product to Ready or Error
         if (m.status or "").lower() == "published":
+            m.needs_republish = True
             ready_count += 1
             continue
 
@@ -1975,7 +2076,7 @@ async def transfer_to_account(req: TransferAccountRequest, db: Session = Depends
     All company-identifying brand attributes (Marke, WEEE, Materialhinweis, BattVO, etc.)
     are cleanly replaced with the target account's canonical credentials.
     """
-    from services.brand_guard import prepare_attributes_for_transfer
+    from services.brand_guard import prepare_attributes_for_transfer, sanitize_brand_text
     from services.validator import validate_product
     from services.categories_repo import get_allowed_attribute_names
     from services.aftercool_twin import resolve_twin_product
@@ -2053,39 +2154,62 @@ async def transfer_to_account(req: TransferAccountRequest, db: Session = Depends
     for a in src_attrs_all:
         attrs_by_ean[a.product_ean][a.attribute_name] = a.attribute_value
 
-    # 3. Resolve target factory twin products map once (not per-item)
-    from services.aftercool_twin import get_factory_product_map, _normalize_title
-    target_name_map = {}
+    # 3. Resolve target & source factory product indexes once (preserves duplicate-title items)
+    from services.aftercool_twin import (
+        get_factory_product_index,
+        match_twin_candidate,
+        _normalize_title,
+    )
+    target_by_name = {}
     if resolved_target_factory_id:
         try:
-            target_name_map = await get_factory_product_map(resolved_target_factory_id, tgt_acc_str)
+            target_by_name, _ = await get_factory_product_index(resolved_target_factory_id, tgt_acc_str)
         except Exception as e:
-            logger.warning(f"Could not load target factory product map: {e}")
+            logger.warning(f"Could not load target factory product index: {e}")
 
-    # Pre-resolve twin target EANs in memory
-    src_ean_to_name = {}
-    if source_fid and any(not src_m.product_name for src_m in source_mappings):
+    # Always fetch original Aftercool metadata for the source factory so twin matching
+    # succeeds even when product_name was edited (manually or via AI) in source_account,
+    # and disambiguates duplicate titles by price + image_url.
+    src_by_ean = {}
+    if source_fid:
         try:
-            from services.aftercool_twin import get_factory_product_map
-            src_map = await get_factory_product_map(source_fid, src_acc_str)
-            src_ean_to_name = {e: n for n, e in src_map.items()}
+            _, src_by_ean = await get_factory_product_index(source_fid, src_acc_str)
         except Exception as e:
-            logger.warning(f"Could not load source factory product map: {e}")
+            logger.warning(f"Could not load source factory product index: {e}")
 
     target_info_by_src_ean = {}
     all_target_eans = set()
     unresolved_twins = []
     for src_m in source_mappings:
         src_ean = src_m.product_ean
-        prod_name = src_m.product_name or src_ean_to_name.get(src_ean)
+        src_info = src_by_ean.get(src_ean) or {}
+        orig_aftercool_name = src_info.get("name")
+        src_match_price = src_info.get("price") or src_m.price_af or src_m.price
+        src_match_img = src_info.get("image_key") or src_m.image_url
         tgt_fid = resolved_target_factory_id
         tgt_ean = None
-        tgt_pname = prod_name
-        if prod_name and target_name_map:
-            norm_name = _normalize_title(prod_name)
-            if matched_ean := target_name_map.get(norm_name):
-                tgt_ean = matched_ean
-        
+
+        if target_by_name:
+            # 1) Primary match: original Aftercool source title -> Aftercool target candidates
+            candidates = (
+                target_by_name.get(_normalize_title(orig_aftercool_name))
+                if orig_aftercool_name
+                else None
+            )
+            # 2) Fallback: local DB product_name (e.g. if product was not in Aftercool index)
+            if not candidates and src_m.product_name:
+                candidates = target_by_name.get(_normalize_title(src_m.product_name))
+            if candidates:
+                tgt_ean = match_twin_candidate(
+                    candidates,
+                    src_price=src_match_price,
+                    src_image_key=src_match_img,
+                    used_target_eans=all_target_eans,
+                )
+
+        raw_target_title = src_m.product_name or orig_aftercool_name
+        tgt_pname = sanitize_brand_text(tgt_acc_str, raw_target_title) if raw_target_title else None
+
         if not tgt_ean:
             unresolved_twins.append(src_ean)
         else:
@@ -2181,9 +2305,10 @@ async def transfer_to_account(req: TransferAccountRequest, db: Session = Depends
                 account_name=req.target_account,
                 source_account=mapping_source_acc,
                 category_id=target_cat_id,
-                product_name=tgt_pname or src_m.product_name,
-                has_ai_title=False,
+                product_name=tgt_pname or sanitize_brand_text(tgt_acc_str, src_m.product_name),
+                has_ai_title=bool(src_m.has_ai_title),
                 price=final_src_price,
+                has_manual_price=bool(getattr(src_m, "has_manual_price", False)) if _is_pos_price(src_m.price) else False,
                 price_af=final_src_price_af,
                 image_url=src_m.image_url,
                 last_synced_at=src_m.last_synced_at
@@ -2195,11 +2320,13 @@ async def transfer_to_account(req: TransferAccountRequest, db: Session = Depends
                 tgt_m.category_id = target_cat_id
             tgt_m.factory_id = final_tgt_fid
             tgt_m.source_account = mapping_source_acc
-            if tgt_pname or src_m.product_name:
-                tgt_m.product_name = tgt_pname or src_m.product_name
-                tgt_m.has_ai_title = False
+            resolved_title = tgt_pname or sanitize_brand_text(tgt_acc_str, src_m.product_name)
+            if resolved_title:
+                tgt_m.product_name = resolved_title
+                tgt_m.has_ai_title = bool(src_m.has_ai_title)
             if _is_pos_price(src_m.price):
                 tgt_m.price = src_m.price
+                tgt_m.has_manual_price = bool(getattr(src_m, "has_manual_price", False))
             elif _is_pos_price(src_m.price_af) and not _is_pos_price(tgt_m.price):
                 tgt_m.price = src_m.price_af
             if _is_pos_price(src_m.price_af):
@@ -2266,7 +2393,15 @@ async def get_mass_edit_schema(req: MassEditSchemaRequest, db: Session = Depends
     ).all()
 
     if not mappings_list:
-        return {"shared_attrs": [], "other_attrs": [], "current_values": {}, "categories": [], "unmapped_eans": req.product_eans}
+        return {"shared_attrs": [], "other_attrs": [], "current_values": {}, "current_prices": {}, "categories": [], "unmapped_eans": req.product_eans, "total_eans": len(req.product_eans), "mapped_eans": 0}
+
+    current_prices: dict = {}
+    for m in mappings_list:
+        eff_price = m.price if (m.price is not None and str(m.price).strip()) else (
+            m.price_af if (m.price_af is not None and str(m.price_af).strip() and not m.has_manual_price) else None
+        )
+        if eff_price is not None:
+            current_prices[m.product_ean] = str(eff_price).strip()
 
     cat_to_eans: dict = {}
     ean_to_cat: dict = {}
@@ -2278,7 +2413,7 @@ async def get_mass_edit_schema(req: MassEditSchemaRequest, db: Session = Depends
         ean_to_cat[m.product_ean] = cid
 
     if not cat_to_eans:
-        return {"shared_attrs": [], "other_attrs": [], "current_values": {}, "categories": [], "unmapped_eans": req.product_eans}
+        return {"shared_attrs": [], "other_attrs": [], "current_values": {}, "current_prices": current_prices, "categories": [], "unmapped_eans": req.product_eans, "total_eans": len(req.product_eans), "mapped_eans": 0}
 
     from services.categories_repo import get_category_by_id, get_groups
 
@@ -2403,6 +2538,7 @@ async def get_mass_edit_schema(req: MassEditSchemaRequest, db: Session = Depends
         "shared_attrs": shared_attrs,
         "other_attrs": other_attrs,
         "current_values": current_values,
+        "current_prices": current_prices,
         "categories": cat_infos,
         "unmapped_eans": unmapped_eans,
         "total_eans": len(req.product_eans),
@@ -2465,16 +2601,23 @@ async def generate_ai_titles(
 
     from services.categories_service import resolve_category_names
 
-    # 2. Query target products with strict account isolation
+    # 2. Query target products with strict account isolation.
+    # When explicit EANs are provided, look them up by (account_name, product_ean)
+    # regardless of factory_id so existing mappings with a legacy/empty factory_id
+    # are never missed or overwritten with an empty "Not Mapped" row.
     query = db.query(models.ProductMapping).filter(
-        models.ProductMapping.factory_id == factory_id_clean,
         models.ProductMapping.account_name == target_account
     )
-
     if clean_eans:
         query = query.filter(models.ProductMapping.product_ean.in_(clean_eans))
+    else:
+        query = query.filter(models.ProductMapping.factory_id == factory_id_clean)
 
     mappings = query.all()
+    if clean_eans and factory_id_clean:
+        for m in mappings:
+            if not m.factory_id:
+                m.factory_id = factory_id_clean
 
     # Clean incoming titles from client
     clean_titles = {str(k).strip(): str(v).strip() for k, v in (req.titles or {}).items() if v and str(v).strip()}
@@ -2552,7 +2695,10 @@ async def generate_ai_titles(
     if req.category_id and req.category_name:
         cat_names[str(req.category_id)] = req.category_name
 
-    # 5. Concurrently generate titles with Semaphore(15)
+    # 5. Concurrently generate titles with Semaphore(15) using saved bullet points & attributes
+    from services.ai_model_config import resolve_ai_model_preset
+    active_model_preset = resolve_ai_model_preset(db=db, user=current_user, account=target_account)
+    title_context_map = load_title_context_map(db, target_account, [m.product_ean for m in mappings])
     sem = asyncio.Semaphore(15)
     updated_map: Dict[str, str] = {}
     errors_map: Dict[str, str] = {}
@@ -2571,12 +2717,16 @@ async def generate_ai_titles(
             return
 
         cat_name = cat_names.get(str(pm.category_id), "") or req.category_name or "Möbel"
+        ctx_data = title_context_map.get(ean, {})
 
         async with sem:
             new_title = await generate_single_ai_title(
                 api_key=custom_api_key,
                 current_title=current_title,
-                category_name=cat_name
+                category_name=cat_name,
+                bullet_points=ctx_data.get("bullet_points"),
+                attributes=ctx_data.get("attributes"),
+                model_preset=active_model_preset,
             )
             if new_title:
                 updated_map[ean] = new_title
@@ -2604,7 +2754,10 @@ async def generate_ai_titles(
 
                 # Status preservation guard: Never reset 'Ready' or mapped product to 'Not Mapped'
                 orig_st = original_statuses.get(pm.product_ean)
-                if orig_st and orig_st in ("Ready", "Need Attributes", "Error"):
+                if orig_st and orig_st.lower() == "published":
+                    pm.status = orig_st
+                    pm.needs_republish = True
+                elif orig_st and orig_st in ("Ready", "Need Attributes", "Error"):
                     pm.status = orig_st
                 elif pm.category_id and pm.status == "Not Mapped":
                     pm.status = "Need Attributes"
@@ -2618,4 +2771,95 @@ async def generate_ai_titles(
         "updated": updated_map,
         "errors": errors_map
     }
+
+
+class OttoPricePushRequest(BaseModel):
+    factory_id: str
+    account: str
+    product_eans: Optional[List[str]] = None
+
+
+@router.post("/otto-prices/preview")
+def preview_otto_prices(req: OttoPricePushRequest, db: Session = Depends(get_db)):
+    """Preview all factory products with unsynced manual prices ready for POST /v5/products/prices."""
+    from services.factory_exclusions import resolve_account_scope, require_factory_eans_allowed
+    from services.otto_price_push_service import preview_factory_price_updates
+
+    acc = resolve_account_scope(db, req.account, req.factory_id, req.product_eans or [])
+    if req.product_eans:
+        require_factory_eans_allowed(db, acc, req.factory_id, req.product_eans)
+    try:
+        return preview_factory_price_updates(
+            db,
+            account=acc,
+            factory_id=req.factory_id,
+            product_eans=req.product_eans,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+
+@router.post("/otto-prices/push")
+async def push_otto_prices(req: OttoPricePushRequest, db: Session = Depends(get_db)):
+    """Push unsynced manual prices directly to OTTO Market via POST /v5/products/prices."""
+    from starlette.concurrency import run_in_threadpool
+    from services.factory_exclusions import resolve_account_scope, require_factory_eans_allowed
+    from services.otto_price_push_service import push_factory_price_updates
+
+    acc = resolve_account_scope(db, req.account, req.factory_id, req.product_eans or [])
+    if req.product_eans:
+        require_factory_eans_allowed(db, acc, req.factory_id, req.product_eans)
+    try:
+        return await run_in_threadpool(
+            push_factory_price_updates,
+            db,
+            account=acc,
+            factory_id=req.factory_id,
+            product_eans=req.product_eans,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+
+class OttoDeactivateRequest(BaseModel):
+    account: str
+    eans: List[str] = []
+
+
+@router.post("/otto-deactivate/preview")
+def otto_deactivate_preview(
+    req: OttoDeactivateRequest,
+    current_user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Read-only preview of OTTO deactivation, mapping reset, and Drip Feed removal."""
+    from services.otto_deactivate_service import preview_deactivation
+
+    try:
+        return preview_deactivation(db=db, account=req.account, raw_eans=req.eans)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+
+@router.post("/otto-deactivate/execute")
+async def otto_deactivate_execute(
+    req: OttoDeactivateRequest,
+    current_user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Deactivate SKUs on OTTO (POST /v5/products/active-status), remove PENDING Drip Feed items, and reset local mappings."""
+    from starlette.concurrency import run_in_threadpool
+    from services.otto_deactivate_service import execute_deactivation
+
+    try:
+        return await run_in_threadpool(
+            execute_deactivation,
+            db,
+            req.account,
+            req.eans,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+
 

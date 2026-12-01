@@ -535,6 +535,54 @@ def parse_composite_dimensions(dimensions_str: str) -> dict[str, str]:
     return res
 
 
+def remap_length_width_to_width_depth(
+    attrs: dict[str, Any],
+    allowed: set[str],
+) -> dict[str, Any]:
+    """
+    For categories whose OTTO schema has Breite + Tiefe but NO Länge (e.g. Sofas / 3-Sitzer),
+    Aftercool commonly stores sofa dimensions as Länge (overall width, e.g. 210) and Breite (depth, e.g. 88).
+    When Länge is present and not allowed by the schema, and Tiefe is missing, remap:
+      - If Breite is also set: Tiefe <- old Breite, Breite <- old Länge
+      - If Breite is empty:    Breite <- old Länge
+    """
+    if not isinstance(attrs, dict) or not allowed:
+        return attrs
+
+    allowed_lower = {str(a).strip().lower() for a in allowed}
+    if "länge" in allowed_lower or "breite" not in allowed_lower or "tiefe" not in allowed_lower:
+        return attrs
+
+    key_map = {str(k).strip().lower(): k for k in attrs.keys()}
+    laenge_key = key_map.get("länge")
+    if not laenge_key:
+        return attrs
+
+    raw_laenge = attrs.get(laenge_key)
+    laenge_val = raw_laenge[0] if isinstance(raw_laenge, list) and raw_laenge else raw_laenge
+    clean_laenge = clean_dimension_value(laenge_val)
+    if not clean_laenge:
+        return attrs
+
+    tiefe_key = key_map.get("tiefe")
+    raw_tiefe = attrs.get(tiefe_key) if tiefe_key else None
+    tiefe_val = raw_tiefe[0] if isinstance(raw_tiefe, list) and raw_tiefe else raw_tiefe
+    if clean_dimension_value(tiefe_val):
+        # Tiefe is already populated — do not swap.
+        return attrs
+
+    remapped = dict(attrs)
+    breite_key = key_map.get("breite")
+    raw_breite = remapped.get(breite_key) if breite_key else None
+    breite_val = raw_breite[0] if isinstance(raw_breite, list) and raw_breite else raw_breite
+    clean_breite = clean_dimension_value(breite_val)
+
+    if clean_breite:
+        remapped[tiefe_key or "Tiefe"] = clean_breite
+    remapped[breite_key or "Breite"] = clean_laenge
+    return remapped
+
+
 def round_msrp_to_49_or_99(value: float, standard_price: float = 0.0) -> float:
     """
     Rounds MSRP (UVP) value according to the user rule:
@@ -974,9 +1022,11 @@ async def sync_product_data(
         "image_url": product.image_url if product else None,
     } if aftercool_found else {}
 
-    # Category Schema Whitelisting and Numeric Cleaning
+    # Remap Aftercool Länge/Breite -> OTTO Breite/Tiefe for categories that lack Länge (e.g. Sofas)
     if final_category_id:
         allowed = get_allowed_attribute_names(final_category_id)
+        if allowed:
+            merged_attributes = remap_length_width_to_width_depth(merged_attributes, allowed)
         numeric_specs = get_numeric_attributes_for_category(final_category_id)
 
         filtered_attributes = {}
